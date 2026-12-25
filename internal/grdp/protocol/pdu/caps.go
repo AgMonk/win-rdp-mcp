@@ -169,6 +169,7 @@ const (
 	TS_NEG_DRAWNINEGRID_INDEX             = 0x07
 	TS_NEG_LINETO_INDEX                   = 0x08
 	TS_NEG_MULTI_DRAWNINEGRID_INDEX       = 0x09
+	TS_NEG_OPAQUE_RECT_INDEX              = 0x0A
 	TS_NEG_SAVEBITMAP_INDEX               = 0x0B
 	TS_NEG_MULTIDSTBLT_INDEX              = 0x0F
 	TS_NEG_MULTIPATBLT_INDEX              = 0x10

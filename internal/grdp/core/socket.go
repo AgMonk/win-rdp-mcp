@@ -6,10 +6,36 @@ import (
 	"crypto/tls"
 	"encoding/asn1"
 	"errors"
+	"encoding/hex"
+	"log/slog"
 	"math/big"
 	"net"
+	"os"
 	"time"
 )
+
+// traceConn dumps TLS handshake bytes when WIN_RDP_TLS_TRACE=1.
+type traceConn struct {
+	net.Conn
+	wrote, read int
+}
+
+func (c *traceConn) Write(b []byte) (int, error) {
+	if c.wrote < 8192 {
+		c.wrote += len(b)
+		slog.Info("TLS TRACE client->server", "len", len(b), "hex", hex.EncodeToString(b))
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *traceConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.read < 8192 {
+		c.read += n
+		slog.Info("TLS TRACE server->client", "len", n, "hex", hex.EncodeToString(b[:n]))
+	}
+	return n, err
+}
 
 // readBufSize is the size of the buffered reader used for socket reads.
 // RDP packets can be large (bitmap updates, channel data); a 64 KiB buffer
@@ -75,7 +101,11 @@ func (s *SocketLayer) Close() error {
 }
 
 func (s *SocketLayer) StartTLS() error {
-	tlsConn := tls.Client(s.conn, s.trust.clientConfig(s.serverName))
+	conn := s.conn
+	if os.Getenv("WIN_RDP_TLS_TRACE") == "1" {
+		conn = &traceConn{Conn: conn}
+	}
+	tlsConn := tls.Client(conn, s.trust.clientConfig(s.serverName))
 	if err := tlsConn.Handshake(); err != nil {
 		return explainHandshakeError(s.serverName, err)
 	}

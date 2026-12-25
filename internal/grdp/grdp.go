@@ -85,6 +85,10 @@ type RdpClient struct {
 	decompressPool  sync.Pool // pools []uint8 buffers for bitmap decompression
 	flipLinePool    sync.Pool // pools line-sized []uint8 buffers for bitmap vertical flip
 	closed          atomic.Bool
+	// orderRnd renders legacy GDI drawing orders (Win7 and other servers
+	// without RDPGFX) into a shadow framebuffer; nil until the first legacy
+	// bitmap update or order batch arrives.
+	orderRnd *orderRenderer
 
 	// credentials stored for reconnection
 	domain   string
@@ -493,6 +497,9 @@ func (g *RdpClient) doLogin(routingToken []byte) error {
 	g.mcs = t125.NewMCSClient(g.x224, g.kbdLayout, g.keyboardType, g.keyboardSubType)
 	g.sec = sec.NewClient(g.mcs)
 	g.pdu = pdu.NewClient(g.sec)
+	// A new connection restarts the legacy order renderer state (cached
+	// bitmaps/brushes and the shadow framebuffer).
+	g.orderRnd = nil
 	g.channels = plugin.NewChannels(g.sec)
 
 	// Wire user-registered callbacks now that g.pdu is initialised.
@@ -762,64 +769,108 @@ func (g *RdpClient) OnBitmap(paint func([]Bitmap)) *RdpClient {
 		return g
 	}
 	g.pdu.On("bitmap", func(rectangles []pdu.BitmapData) {
-		bs := make([]Bitmap, 0, len(rectangles))
-		var pooled [][]uint8 // track buffers borrowed from pool
+		g.handleBitmapData(rectangles, true)
+	})
+	// Legacy GDI drawing orders (MS-RDPEGDI). They are rendered into a
+	// shadow framebuffer that mirrors bitmap updates; the dirty region is
+	// then delivered through the regular paint callback.
+	g.pdu.On("orders", g.handleOrders)
+	return g
+}
 
-		for _, v := range rectangles {
-			data := v.BitmapDataStream
-			Bpp := bpp(v.BitsPerPixel)
-			if Bpp == 0 {
-				// 1/4/8 bpp indexed formats reference a palette this client
-				// does not negotiate (it advertises 24 bpp); skip the update
-				// instead of emitting undecodable data.
-				slog.Warn("skipping bitmap with unsupported bit depth", "bpp", v.BitsPerPixel)
+// ensureOrderRenderer lazily allocates the legacy order renderer. Must be
+// called from the paint goroutine only (or while no orders can arrive).
+func (g *RdpClient) ensureOrderRenderer() *orderRenderer {
+	if g.orderRnd == nil {
+		g.orderRnd = newOrderRenderer(g.width, g.height)
+	}
+	return g.orderRnd
+}
+
+// handleOrders renders a decoded fast-path order batch and emulates the
+// resulting framebuffer change as a top-down BGRA32 bitmap update.
+func (g *RdpClient) handleOrders(orders []pdu.OrderPdu) {
+	if g.onBitmapPaintFn == nil {
+		return
+	}
+	r := g.ensureOrderRenderer()
+	rects := r.process(orders)
+	if len(rects) == 0 {
+		return
+	}
+	g.handleBitmapData(rects, false)
+}
+
+// handleBitmapData decodes pdu bitmap updates into Bitmap values, invokes the
+// paint callback and (when mirror is true) mirrors the same pixels into the
+// legacy order renderer's shadow framebuffer so ScrBlt/MemBlt sources are
+// accurate.
+func (g *RdpClient) handleBitmapData(rectangles []pdu.BitmapData, mirror bool) {
+	bs := make([]Bitmap, 0, len(rectangles))
+	var pooled [][]uint8 // track buffers borrowed from pool
+
+	for _, v := range rectangles {
+		data := v.BitmapDataStream
+		Bpp := bpp(v.BitsPerPixel)
+		if Bpp == 0 {
+			// 1/4/8 bpp indexed formats reference a palette this client
+			// does not negotiate (it advertises 24 bpp); skip the update
+			// instead of emitting undecodable data.
+			slog.Warn("skipping bitmap with unsupported bit depth", "bpp", v.BitsPerPixel)
+			continue
+		}
+
+		if v.Flags&pdu.BITMAP_NO_PROCESSING != 0 {
+			// Surface command / decoded order output: data is already
+			// decoded top-down BGRA.
+		} else if v.IsCompress() {
+			buf := g.decompressPool.Get().([]uint8)
+			buf = core.DecompressInto(v.BitmapDataStream, buf, int(v.Width), int(v.Height), Bpp)
+			data = buf
+			pooled = append(pooled, buf)
+		} else {
+			// Uncompressed bitmaps are bottom-up; flip to top-down.
+			stride := int(v.Width) * Bpp
+			h := int(v.Height)
+			if len(data) < stride*h {
+				// Truncated/malformed stream: flipping in place would
+				// read/write out of bounds.
+				slog.Warn("skipping truncated bitmap", "len", len(data), "need", stride*h)
 				continue
 			}
-
-			if v.Flags&pdu.BITMAP_NO_PROCESSING != 0 {
-				// Surface command: data is already decoded top-down BGRA
-			} else if v.IsCompress() {
-				buf := g.decompressPool.Get().([]uint8)
-				buf = core.DecompressInto(v.BitmapDataStream, buf, int(v.Width), int(v.Height), Bpp)
-				data = buf
-				pooled = append(pooled, buf)
+			tmp := g.flipLinePool.Get().([]byte)
+			if cap(tmp) < stride {
+				tmp = make([]byte, stride)
 			} else {
-				// Uncompressed bitmaps are bottom-up; flip to top-down.
-				stride := int(v.Width) * Bpp
-				h := int(v.Height)
-				if len(data) < stride*h {
-					// Truncated/malformed stream: flipping in place would
-					// read/write out of bounds.
-					slog.Warn("skipping truncated bitmap", "len", len(data), "need", stride*h)
-					continue
-				}
-				tmp := g.flipLinePool.Get().([]byte)
-				if cap(tmp) < stride {
-					tmp = make([]byte, stride)
-				} else {
-					tmp = tmp[:stride]
-				}
-				for y := 0; y < h/2; y++ {
-					top := y * stride
-					bot := (h - 1 - y) * stride
-					copy(tmp, data[top:top+stride])
-					copy(data[top:top+stride], data[bot:bot+stride])
-					copy(data[bot:bot+stride], tmp)
-				}
-				g.flipLinePool.Put(tmp[:cap(tmp)])
+				tmp = tmp[:stride]
 			}
-
-			b := Bitmap{int(v.DestLeft), int(v.DestTop), int(v.DestRight), int(v.DestBottom),
-				int(v.Width), int(v.Height), Bpp, int(v.BitsPerPixel), data}
-			bs = append(bs, b)
+			for y := 0; y < h/2; y++ {
+				top := y * stride
+				bot := (h - 1 - y) * stride
+				copy(tmp, data[top:top+stride])
+				copy(data[top:top+stride], data[bot:bot+stride])
+				copy(data[bot:bot+stride], tmp)
+			}
+			g.flipLinePool.Put(tmp[:cap(tmp)])
 		}
-		paint(bs)
 
-		for _, buf := range pooled {
-			g.decompressPool.Put(buf[:cap(buf)])
+		b := Bitmap{int(v.DestLeft), int(v.DestTop), int(v.DestRight), int(v.DestBottom),
+			int(v.Width), int(v.Height), Bpp, int(v.BitsPerPixel), data}
+		bs = append(bs, b)
+	}
+
+	if mirror {
+		r := g.ensureOrderRenderer()
+		for i := range bs {
+			r.mirrorBitmap(&bs[i])
 		}
-	})
-	return g
+	}
+
+	g.onBitmapPaintFn(bs)
+
+	for _, buf := range pooled {
+		g.decompressPool.Put(buf[:cap(buf)])
+	}
 }
 
 // OnClipboard registers callbacks for bidirectional clipboard sharing.

@@ -63,8 +63,30 @@ func (e *UntrustedCertificateError) Unwrap() error { return e.Err }
 func (t ServerTrust) clientConfig(serverName string) *tls.Config {
 	cfg := &tls.Config{
 		ServerName: serverName,
-		MinVersion: tls.VersionTLS12,
+		// Patched for legacy Windows 7 RDP servers that only offer TLS 1.0
+		// with RSA key exchange / 3DES cipher suites.
+		MinVersion: tls.VersionTLS10,
 		MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{
+			// Order mirrors what OpenSSL negotiates with this legacy
+			// Schannel server: ECDHE_RSA + CBC + SHA1 first (TLS 1.0).
+			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+			// ECDSA-certificate suites (kept last so RSA/Schannel servers are
+			// unaffected; needed when the server presents an ECDSA cert).
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		},
 	}
 	switch t.mode {
 	case trustPinnedCertificate:

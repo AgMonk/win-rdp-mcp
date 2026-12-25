@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -165,6 +166,9 @@ func (t *TPKT) StartNLA() error {
 	slog.Debug("StartNLA: TLS handshake complete")
 	req := nla.EncodeDERTRequest([]nla.Message{t.ntlm.GetNegotiateMessage()}, nil, nil)
 	slog.Debug("StartNLA send", "req", core.Hex(req), "len", len(req))
+	if os.Getenv("WIN_RDP_TLS_TRACE") == "1" {
+		slog.Info("StartNLA TRACE send", "len", len(req), "hex", core.Hex(req))
+	}
 	_, err = t.Conn.Write(req)
 	if err != nil {
 		slog.Error("send NegotiateMessage", "err", err)
@@ -277,11 +281,29 @@ func (t *TPKT) SetFastPathListener(f core.FastPathListener) {
 	t.fastPathListener = f
 }
 
+// SendFastPath frames a client-to-server fast-path input PDU
+// (MS-RDPBCGR 2.2.8.1.2 TS_FP_INPUT_PDU).
+//
+// data[0] is the caller-built fpInputHeader byte (action | numEvents<<2 |
+// flags), followed by the already-encoded fast-path input events.  The
+// on-the-wire layout is:
+//
+//	fpInputHeader (1 byte) | 0x8000|length (2 bytes, big-endian) | events...
+//
+// where length is the overall PDU length (header + length field + events).
+// The previous implementation prepended an extra fast-path action byte
+// before the length, which made the server read fpInputHeader=0x00
+// (numEvents=0), then treat the caller's header byte as the optional
+// numEvents field, and fail with ERRINFO_INPUTPDUBADLENGTH (0x10DE).
 func (t *TPKT) SendFastPath(secFlag byte, data []byte) (n int, err error) {
+	if len(data) == 0 {
+		return 0, fmt.Errorf("tpkt: empty fast-path PDU")
+	}
 	buf := writePool.Get().([]byte)
-	hdr := uint16(len(data)+3) | 0x8000
-	buf = append(buf[:0], FASTPATH_ACTION_FASTPATH|((secFlag&0x3)<<6), byte(hdr>>8), byte(hdr))
-	buf = append(buf, data...)
+	hdr := uint16(len(data)+2) | 0x8000
+	first := data[0] | ((secFlag & 0x3) << 6)
+	buf = append(buf[:0], first, byte(hdr>>8), byte(hdr))
+	buf = append(buf, data[1:]...)
 	n, err = t.Conn.Write(buf)
 	writePool.Put(buf[:0])
 	return

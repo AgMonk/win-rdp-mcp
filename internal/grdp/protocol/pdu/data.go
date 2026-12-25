@@ -1656,13 +1656,13 @@ const (
 	FASTPATH_FRAGMENT_NEXT   = (0x3 << 4)
 )
 
-func readFastPathUpdatePDU(r io.Reader, code uint8) (*FastPathUpdatePDU, error) {
+func readFastPathUpdatePDU(r io.Reader, code uint8, ordersDec *OrderDecoder) (*FastPathUpdatePDU, error) {
 	f := &FastPathUpdatePDU{}
 	var err error
 	var d UpdateData
 	switch code {
 	case FASTPATH_UPDATETYPE_ORDERS:
-		d = &FastPathOrdersPDU{}
+		d = &FastPathOrdersPDU{decoder: ordersDec}
 	case FASTPATH_UPDATETYPE_BITMAP:
 		d = &FastPathBitmapUpdateDataPDU{}
 	case FASTPATH_UPDATETYPE_PALETTE:
@@ -1822,6 +1822,9 @@ type ScancodeKeyEvent struct {
 	Pad2Octets    uint16 `struc:"little"`
 }
 
+// Serialize emits the slow-path TS_KEYBOARD_EVENT wire format
+// (MS-RDPBCGR 2.2.8.1.1.3.1.1.1): keyboardFlags (2 bytes), keyCode (2 bytes),
+// pad2Octets (2 bytes) -- 6 bytes total.
 func (p *ScancodeKeyEvent) Serialize() []byte {
 	return []byte{
 		byte(p.KeyboardFlags), byte(p.KeyboardFlags >> 8),

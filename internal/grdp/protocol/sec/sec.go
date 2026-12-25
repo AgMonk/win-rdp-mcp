@@ -13,6 +13,7 @@ import (
 	"github.com/lunixbochs/struc"
 	"io"
 	"log/slog"
+	"os"
 	"unicode/utf16"
 
 	"github.com/stubbedev/win-rdp-mcp/internal/grdp/core"
@@ -490,6 +491,9 @@ func masterSecret(secret, random1, random2 []byte) []byte {
 func (c *Client) sendInfoPkt() {
 	extended := c.ClientCoreData().RdpVersion >= gcc.RDP_VERSION_5_PLUS
 	slog.Debug("sendInfoPkt", "hasExtended", extended)
+	if os.Getenv("WIN_RDP_TLS_TRACE") == "1" {
+		slog.Info("INFO TRACE", "flag", c.info.Flag, "domain", core.Hex(c.info.Domain), "user", core.Hex(c.info.UserName), "passLen", len(c.info.Password), "pass", core.Hex(c.info.Password), "rdpVer", c.ClientCoreData().RdpVersion)
+	}
 	c.sendFlagged(INFO_PKT, c.info.Serialize(extended))
 }
 

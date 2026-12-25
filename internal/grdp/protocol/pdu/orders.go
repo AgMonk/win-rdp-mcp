@@ -1,8 +1,18 @@
 package pdu
 
+// Legacy RDP drawing orders (MS-RDPEGDI): decoding.
+//
+// Windows 7 (and any server without the RDPGFX dynamic channel) paints most
+// of the desktop with legacy GDI drawing orders carried in fast-path
+// UPDATETYPE_ORDERS packets instead of bitmap updates.  This file decodes
+// those orders into plain structs; the rendering side lives in
+// internal/grdp/order_renderer.go.
+//
+// The wire format implemented here follows FreeRDP's libfreerdp/core/orders.c
+// (update_recv_*), which is the de-facto reference implementation.
+
 import (
-	"bytes"
-	"errors"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,35 +33,33 @@ const (
 	TS_ZERO_FIELD_BYTE_BIT1 = 0x80
 )
 
-type PrimaryOrderType uint8
-
+// Primary drawing order types (wire orderType codes, NOT capability indexes).
 const (
-	ORDER_TYPE_DSTBLT = 0x00 //0
-	ORDER_TYPE_PATBLT = 0x01 //1
-	ORDER_TYPE_SCRBLT = 0x02 //2
-	//ORDER_TYPE_DRAWNINEGRID       = 0x07 //7
-	//ORDER_TYPE_MULTI_DRAWNINEGRID = 0x08 //8
-	ORDER_TYPE_LINETO     = 0x09 //9
-	ORDER_TYPE_OPAQUERECT = 0x0A //10
-	ORDER_TYPE_SAVEBITMAP = 0x0B //11
-	ORDER_TYPE_MEMBLT     = 0x0D //13
-	ORDER_TYPE_MEM3BLT    = 0x0E //14
-	//ORDER_TYPE_MULTIDSTBLT        = 0x0F //15
-	//ORDER_TYPE_MULTIPATBLT        = 0x10 //16
-	//ORDER_TYPE_MULTISCRBLT        = 0x11 //17
-	//ORDER_TYPE_MULTIOPAQUERECT    = 0x12 //18
-	//ORDER_TYPE_FAST_INDEX         = 0x13 //19
-	ORDER_TYPE_POLYGON_SC = 0x14 //20
-	ORDER_TYPE_POLYGON_CB = 0x15 //21
-	ORDER_TYPE_POLYLINE   = 0x16 //22
-	//ORDER_TYPE_FAST_GLYPH         = 0x18 //24
-	ORDER_TYPE_ELLIPSE_SC = 0x19 //25
-	ORDER_TYPE_ELLIPSE_CB = 0x1A //26
-	ORDER_TYPE_TEXT2      = 0x1B //27
+	ORDER_TYPE_DSTBLT               = 0x00
+	ORDER_TYPE_PATBLT               = 0x01
+	ORDER_TYPE_SCRBLT               = 0x02
+	ORDER_TYPE_DRAW_NINE_GRID       = 0x07
+	ORDER_TYPE_MULTI_DRAW_NINE_GRID = 0x08
+	ORDER_TYPE_LINE_TO              = 0x09
+	ORDER_TYPE_OPAQUE_RECT          = 0x0A
+	ORDER_TYPE_SAVE_BITMAP          = 0x0B
+	ORDER_TYPE_MEMBLT               = 0x0D
+	ORDER_TYPE_MEM3BLT              = 0x0E
+	ORDER_TYPE_MULTI_DSTBLT         = 0x0F
+	ORDER_TYPE_MULTI_PATBLT         = 0x10
+	ORDER_TYPE_MULTI_SCRBLT         = 0x11
+	ORDER_TYPE_MULTI_OPAQUE_RECT    = 0x12
+	ORDER_TYPE_FAST_INDEX           = 0x13
+	ORDER_TYPE_POLYGON_SC           = 0x14
+	ORDER_TYPE_POLYGON_CB           = 0x15
+	ORDER_TYPE_POLYLINE             = 0x16
+	ORDER_TYPE_FAST_GLYPH           = 0x18
+	ORDER_TYPE_ELLIPSE_SC           = 0x19
+	ORDER_TYPE_ELLIPSE_CB           = 0x1A
+	ORDER_TYPE_GLYPH_INDEX          = 0x1B
 )
 
-type SecondaryOrderType uint8
-
+// Secondary drawing order types.
 const (
 	ORDER_TYPE_BITMAP_UNCOMPRESSED     = 0x00
 	ORDER_TYPE_CACHE_COLOR_TABLE       = 0x01
@@ -63,30 +71,7 @@ const (
 	ORDER_TYPE_BITMAP_COMPRESSED_V3    = 0x08
 )
 
-func (s SecondaryOrderType) String() string {
-	name := "Unknown"
-	switch s {
-	case ORDER_TYPE_BITMAP_UNCOMPRESSED:
-		name = "Cache Bitmap"
-	case ORDER_TYPE_CACHE_COLOR_TABLE:
-		name = "Cache Color Table"
-	case ORDER_TYPE_CACHE_BITMAP_COMPRESSED:
-		name = "Cache Bitmap (Compressed)"
-	case ORDER_TYPE_CACHE_GLYPH:
-		name = "Cache Glyph"
-	case ORDER_TYPE_BITMAP_UNCOMPRESSED_V2:
-		name = "Cache Bitmap V2"
-	case ORDER_TYPE_BITMAP_COMPRESSED_V2:
-		name = "Cache Bitmap V2 (Compressed)"
-	case ORDER_TYPE_CACHE_BRUSH:
-		name = "Cache Brush"
-	case ORDER_TYPE_BITMAP_COMPRESSED_V3:
-		name = "Cache Bitmap V3"
-	}
-	return fmt.Sprintf("[0x%02d] %s", s, name)
-}
-
-/* Alternate Secondary Drawing Orders */
+// Alternate secondary drawing order types (controlFlags >> 2).
 const (
 	ORDER_TYPE_SWITCH_SURFACE          = 0x00
 	ORDER_TYPE_CREATE_OFFSCREEN_BITMAP = 0x01
@@ -105,10 +90,15 @@ const (
 )
 
 const (
-	GLYPH_FRAGMENT_NOP = 0x00
-	GLYPH_FRAGMENT_USE = 0xFE
-	GLYPH_FRAGMENT_ADD = 0xFF
+	CACHED_BRUSH = 0x80
+	BMF_1BPP     = 0x1
+	BMF_8BPP     = 0x3
+	BMF_16BPP    = 0x4
+	BMF_24BPP    = 0x5
+	BMF_32BPP    = 0x6
+)
 
+const (
 	CBR2_HEIGHT_SAME_AS_WIDTH      = 0x01
 	CBR2_PERSISTENT_KEY_PRESENT    = 0x02
 	CBR2_NO_BITMAP_COMPRESSION_HDR = 0x08
@@ -116,37 +106,258 @@ const (
 )
 
 const (
-	ORDER_PRIMARY = iota
-	ORDER_SECONDARY
-	ORDER_ALTSEC
+	CBR3_IGNORABLE_FLAG = 0x08
+	CBR3_DO_NOT_CACHE   = 0x10
 )
 
+// noBitmapCompressionHdr is the legacy CACHE_BITMAP_ORDER extraFlags bit that
+// tells the client the 8-byte compression header is absent.
+const noBitmapCompressionHdr = 0x0400
+
+// BitmapCacheWaitingListIndex marks a cache bitmap order that must not be
+// stored in the bitmap cache (CBR2_DO_NOT_CACHE / CBR3_DO_NOT_CACHE).
+const BitmapCacheWaitingListIndex = 0x7FFF
+
+// OrderKind discriminates the three order families.
+type OrderKind uint8
+
+const (
+	OrderKindPrimary OrderKind = iota + 1
+	OrderKindSecondary
+	OrderKindAltSec
+)
+
+// OrderBounds is the clipping rectangle carried by TS_BOUNDS.  Right/Bottom
+// are inclusive pixel coordinates.
+type OrderBounds struct {
+	Left, Top, Right, Bottom int32
+}
+
+// OrderBrush is the RDP brush structure embedded in PatBlt, Mem3Blt,
+// PolygonCB, EllipseCB and GlyphIndex orders.
+type OrderBrush struct {
+	X, Y  uint8
+	Style uint8
+	Hatch uint8
+
+	// Derived when Style&CACHED_BRUSH != 0:
+	Index uint8 // index into the brush cache (= Hatch)
+	Bpp   uint8 // bit depth of the cached brush (1/8/16/24/32)
+
+	// Inline monochrome 8x8 pattern (field 5 present): Data[0] is the top
+	// row, bit 7 is the leftmost pixel, 1 -> backColor, 0 -> foreColor.
+	Data    [8]byte
+	HasData bool
+}
+
+// DeltaPoint is one point of a delta-encoded polygon / polyline point list.
+type DeltaPoint struct {
+	X, Y int32
+}
+
+// ---------------------------------------------------------------------------
+// Primary orders
+// ---------------------------------------------------------------------------
+
+type DstBltOrder struct {
+	Left, Top, Width, Height int32
+	Rop                      uint8
+}
+
+type PatBltOrder struct {
+	Left, Top, Width, Height int32
+	Rop                      uint8
+	BackColor, ForeColor     uint32
+	Brush                    OrderBrush
+}
+
+type ScrBltOrder struct {
+	Left, Top, Width, Height int32
+	Rop                      uint8
+	XSrc, YSrc               int32
+}
+
+type MemBltOrder struct {
+	CacheID                  uint8
+	ColorIndex               uint8
+	Left, Top, Width, Height int32
+	Rop                      uint8
+	XSrc, YSrc               int32
+	CacheIndex               uint16
+}
+
+type Mem3BltOrder struct {
+	CacheID                  uint8
+	ColorIndex               uint8
+	Left, Top, Width, Height int32
+	Rop                      uint8
+	XSrc, YSrc               int32
+	BackColor, ForeColor     uint32
+	Brush                    OrderBrush
+	CacheIndex               uint16
+}
+
+type LineToOrder struct {
+	BackMode       uint16
+	XStart, YStart int32
+	XEnd, YEnd     int32
+	BackColor      uint32
+	Rop2           uint8
+	PenStyle       uint8
+	PenWidth       uint8
+	PenColor       uint32
+}
+
+type OpaqueRectOrder struct {
+	Left, Top, Width, Height int32
+	Color                    uint32
+}
+
+type SaveBitmapOrder struct {
+	SavedBitmapPosition uint32
+	Left, Top           int32
+	Right, Bottom       int32
+	Operation           uint8
+}
+
+type PolylineOrder struct {
+	XStart, YStart int32
+	Rop2           uint8
+	PenWidth       uint16
+	PenColor       uint32
+	Points         []DeltaPoint
+}
+
+type PolygonSCOrder struct {
+	XStart, YStart int32
+	Rop2, FillMode uint8
+	BrushColor     uint32
+	Points         []DeltaPoint
+}
+
+type PolygonCBOrder struct {
+	XStart, YStart int32
+	Rop2           uint8
+	FillMode       uint8
+	BackColor      uint32
+	ForeColor      uint32
+	Brush          OrderBrush
+	Points         []DeltaPoint
+}
+
+type EllipseSCOrder struct {
+	Left, Top, Right, Bottom int32
+	Rop2, FillMode           uint8
+	Color                    uint32
+}
+
+type EllipseCBOrder struct {
+	Left, Top, Right, Bottom int32
+	Rop2, FillMode           uint8
+	BackColor, ForeColor     uint32
+	Brush                    OrderBrush
+}
+
+type GlyphIndexOrder struct {
+	CacheID, FlAccel, UlCharInc, FOpRedundant uint8
+	BackColor, ForeColor                      uint32
+	BkLeft, BkTop, BkRight, BkBottom          int16
+	OpLeft, OpTop, OpRight, OpBottom          int16
+	Brush                                     OrderBrush
+	X, Y                                      int16
+	Data                                      []byte
+}
+
+// ---------------------------------------------------------------------------
+// Secondary orders
+// ---------------------------------------------------------------------------
+
+// CacheBitmapOrder carries a decoded bitmap cache entry (MS-RDPEGDI
+// CACHE_BITMAP_ORDER, CACHE_BITMAP_V2_ORDER or CACHE_BITMAP_REV3_ORDER).
+// Data is decoded top-down BGRA32 (4 bytes per pixel, width*height*4 bytes)
+// ready to be blitted from a MemBlt/Mem3Blt order; it is nil when the entry
+// could not be decoded (unsupported bpp/codec or corrupt data).
+type CacheBitmapOrder struct {
+	Version    uint8 // 1, 2 or 3
+	CacheID    uint8
+	CacheIndex uint16
+	Width      int
+	Height     int
+	Bpp        uint8 // wire bits per pixel
+	Compressed bool
+	DoNotCache bool
+	Key1, Key2 uint32
+	BGRA       []byte
+}
+
+// CacheBrushOrder is a decoded CACHE_BRUSH_ORDER.  Data holds cx*cy pixels
+// of the brush, rows top-down, packed as bpp bits per pixel (for bpp==1 this
+// is 8 bytes, MSB = leftmost pixel).
+type CacheBrushOrder struct {
+	Index  uint8
+	Bpp    uint8
+	CX, CY uint8
+	Style  uint8
+	Data   []byte
+}
+
+// CacheColorTableOrder is a CACHE_COLOR_TABLE_ORDER.
+type CacheColorTableOrder struct {
+	CacheIndex uint8
+	Colors     [256]uint32
+}
+
+// ---------------------------------------------------------------------------
+// Alternate secondary orders
+// ---------------------------------------------------------------------------
+
+type FrameMarkerOrder struct {
+	Action uint32
+}
+
+type SwitchSurfaceOrder struct {
+	BitmapID uint16
+}
+
+type OffscreenBitmapOrder struct {
+	ID     uint16
+	CX, CY uint16
+}
+
+// OrderPdu is one decoded order from a fast-path UPDATETYPE_ORDERS batch.
+// Exactly one of Primary / Secondary / (AltSec payload) is non-nil depending
+// on Kind.
 type OrderPdu struct {
+	Kind         OrderKind
+	Type         uint8 // primary/secondary order type or altsec type (flags>>2)
 	ControlFlags uint8
-	Type         int
-	Altsec       *Altsec
-	Primary      *Primary
-	Secondary    *Secondary
+	Bounds       OrderBounds
+	HasBounds    bool
+
+	// Kind == OrderKindPrimary: *DstBltOrder, *PatBltOrder, *ScrBltOrder,
+	// *OpaqueRectOrder, *MemBltOrder, *Mem3BltOrder, *LineToOrder,
+	// *SaveBitmapOrder, *PolylineOrder, *PolygonSCOrder, *PolygonCBOrder,
+	// *EllipseSCOrder, *EllipseCBOrder, *GlyphIndexOrder (nil if order type
+	// decoded but has no payload, e.g. unsupported fast-index).
+	Primary any
+
+	// Kind == OrderKindSecondary: *CacheBitmapOrder, *CacheBrushOrder,
+	// *CacheColorTableOrder (nil for ignored secondary orders).
+	Secondary any
+
+	// Kind == OrderKindAltSec.
+	FrameMarker   *FrameMarkerOrder
+	SwitchSurface *SwitchSurfaceOrder
+	Offscreen     *OffscreenBitmapOrder
 }
 
-func (o *OrderPdu) HasBounds() bool {
-	return o.ControlFlags&TS_BOUNDS != 0
-}
+func (o *OrderPdu) HasBoundsInfo() bool { return o.HasBounds }
 
-type Altsec struct {
-}
-
-type Secondary struct {
-}
-
-type Primary struct {
-	Bounds Bounds
-	Data   PrimaryOrder
-}
-
+// FastPathOrdersPDU is the payload of a fast-path UPDATETYPE_ORDERS update.
 type FastPathOrdersPDU struct {
 	NumberOrders uint16
 	OrderPdus    []OrderPdu
+	decoder      *OrderDecoder
 }
 
 func (*FastPathOrdersPDU) FastPathUpdateType() uint8 {
@@ -154,1083 +365,1232 @@ func (*FastPathOrdersPDU) FastPathUpdateType() uint8 {
 }
 
 func (f *FastPathOrdersPDU) Unpack(r io.Reader) error {
-	f.NumberOrders, _ = core.ReadUint16LE(r)
-	//slog.Debug("NumberOrders:", f.NumberOrders)
+	buf, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	dec := f.decoder
+	if dec == nil {
+		dec = &OrderDecoder{}
+	}
+	rd := &orderReader{b: buf}
+	if len(buf) < 2 {
+		return fmt.Errorf("orders pdu too short: %d", len(buf))
+	}
+	f.NumberOrders = rd.u16()
+	if rd.err != nil {
+		return rd.err
+	}
+	f.OrderPdus = make([]OrderPdu, 0, f.NumberOrders)
 	for i := 0; i < int(f.NumberOrders); i++ {
-		var o OrderPdu
-		o.ControlFlags, _ = core.ReadUInt8(r)
-		if o.ControlFlags&TS_STANDARD == 0 {
-			//slog.Debug("Altsec order")
-			o.processAltsecOrder(r)
-			o.Type = ORDER_ALTSEC
-			//return errors.New("Not support")
-		} else if o.ControlFlags&TS_SECONDARY != 0 {
-			//slog.Debug("Secondary order")
-			o.processSecondaryOrder(r)
-			o.Type = ORDER_SECONDARY
-		} else {
-			//slog.Debug("Primary order")
-			o.processPrimaryOrder(r)
-			o.Type = ORDER_PRIMARY
+		if rd.remaining() == 0 {
+			return fmt.Errorf("orders pdu truncated after %d/%d orders", i, f.NumberOrders)
 		}
-
-		if f.OrderPdus == nil {
-			f.OrderPdus = make([]OrderPdu, 0, f.NumberOrders)
+		o, err := dec.decodeOrder(rd)
+		if err != nil {
+			return fmt.Errorf("order %d/%d: %w", i, f.NumberOrders, err)
 		}
 		f.OrderPdus = append(f.OrderPdus, o)
 	}
 	return nil
 }
-func (o *OrderPdu) processAltsecOrder(r io.Reader) error {
-	orderType := o.ControlFlags >> 2
-	//slog.Debug("Altsec:", orderType)
-	switch orderType {
-	case ORDER_TYPE_SWITCH_SURFACE:
-	case ORDER_TYPE_CREATE_OFFSCREEN_BITMAP:
-	case ORDER_TYPE_STREAM_BITMAP_FIRST:
-	case ORDER_TYPE_STREAM_BITMAP_NEXT:
-	case ORDER_TYPE_CREATE_NINE_GRID_BITMAP:
-	case ORDER_TYPE_GDIPLUS_FIRST:
-	case ORDER_TYPE_GDIPLUS_NEXT:
-	case ORDER_TYPE_GDIPLUS_END:
-	case ORDER_TYPE_GDIPLUS_CACHE_FIRST:
-	case ORDER_TYPE_GDIPLUS_CACHE_NEXT:
-	case ORDER_TYPE_GDIPLUS_CACHE_END:
-	case ORDER_TYPE_WINDOW:
-	case ORDER_TYPE_COMPDESK_FIRST:
-	case ORDER_TYPE_FRAME_MARKER:
-		core.ReadUInt32LE(r)
-	}
-
-	return nil
-}
-func (o *OrderPdu) processSecondaryOrder(r io.Reader) error {
-	var sec Secondary
-	length, _ := core.ReadUint16LE(r)
-	flags, _ := core.ReadUint16LE(r)
-	orderType, _ := core.ReadUInt8(r)
-
-	slog.Debug("processSecondaryOrder", "SecondaryOrderType", SecondaryOrderType(orderType))
-
-	b, _ := core.ReadBytes(int(length)+13-6, r)
-	r0 := bytes.NewReader(b)
-
-	switch orderType {
-	case ORDER_TYPE_BITMAP_UNCOMPRESSED:
-		fallthrough
-	case ORDER_TYPE_CACHE_BITMAP_COMPRESSED:
-		compressed := (orderType == ORDER_TYPE_CACHE_BITMAP_COMPRESSED)
-		sec.updateCacheBitmapOrder(r0, compressed, flags)
-	case ORDER_TYPE_BITMAP_UNCOMPRESSED_V2:
-		fallthrough
-	case ORDER_TYPE_BITMAP_COMPRESSED_V2:
-		compressed := (orderType == ORDER_TYPE_BITMAP_COMPRESSED_V2)
-		sec.updateCacheBitmapV2Order(r0, compressed, flags)
-	case ORDER_TYPE_BITMAP_COMPRESSED_V3:
-		sec.updateCacheBitmapV3Order(r0, flags)
-	case ORDER_TYPE_CACHE_COLOR_TABLE:
-		sec.updateCacheColorTableOrder(r0, flags)
-	case ORDER_TYPE_CACHE_GLYPH:
-		sec.updateCacheGlyphOrder(r0, flags)
-	case ORDER_TYPE_CACHE_BRUSH:
-		sec.updateCacheBrushOrder(r0, flags)
-	default:
-		slog.Debug("processSecondaryOrder", "Unsupport order type", orderType)
-	}
-
-	return nil
-}
-func (b *Bounds) updateBounds(r io.Reader) {
-	present, _ := core.ReadUInt8(r)
-
-	if present&1 != 0 {
-		readOrderCoord(r, &b.left, false)
-	} else if present&16 != 0 {
-		readOrderCoord(r, &b.left, true)
-	}
-
-	if present&2 != 0 {
-		readOrderCoord(r, &b.top, false)
-	} else if present&32 != 0 {
-		readOrderCoord(r, &b.top, true)
-	}
-
-	if present&4 != 0 {
-		readOrderCoord(r, &b.right, false)
-	} else if present&64 != 0 {
-		readOrderCoord(r, &b.right, true)
-	}
-	if present&8 != 0 {
-		readOrderCoord(r, &b.bottom, false)
-	} else if present&128 != 0 {
-		readOrderCoord(r, &b.bottom, true)
-	}
-}
-
-type PrimaryOrder interface {
-	Type() int
-	Unpack(io.Reader, uint32, bool) error
-}
-
-var (
-	orderType uint8
-	bounds    Bounds
-)
-
-func (o *OrderPdu) processPrimaryOrder(r io.Reader) error {
-	o.Primary = &Primary{}
-	if o.ControlFlags&TS_TYPE_CHANGE != 0 {
-		orderType, _ = core.ReadUInt8(r)
-	}
-	size := 1
-	switch orderType {
-	case ORDER_TYPE_MEM3BLT, ORDER_TYPE_TEXT2:
-		size = 3
-
-	case ORDER_TYPE_PATBLT, ORDER_TYPE_MEMBLT, ORDER_TYPE_LINETO, ORDER_TYPE_POLYGON_CB, ORDER_TYPE_ELLIPSE_CB:
-		size = 2
-	}
-
-	if o.ControlFlags&TS_ZERO_FIELD_BYTE_BIT0 != 0 {
-		size--
-	}
-	if o.ControlFlags&TS_ZERO_FIELD_BYTE_BIT1 != 0 {
-		if size < 2 {
-			size = 0
-		} else {
-			size -= 2
-		}
-	}
-	var present uint32
-	for i := 0; i < size; i++ {
-		bits, _ := core.ReadUInt8(r)
-		present |= uint32(bits) << (i * 8)
-	}
-
-	if o.ControlFlags&TS_BOUNDS != 0 {
-		if o.ControlFlags&TS_ZERO_BOUNDS_DELTAS == 0 {
-			bounds.updateBounds(r)
-		}
-		//slog.Debug("updateBounds")
-		o.Primary.Bounds = bounds
-	}
-
-	delta := o.ControlFlags&TS_DELTA_COORDINATES != 0
-
-	//slog.Debug(fmt.Sprintf("present=%d,delta=%v", present, delta))
-
-	var p PrimaryOrder
-	switch orderType {
-	case ORDER_TYPE_DSTBLT:
-		p = &Dstblt{}
-
-	case ORDER_TYPE_PATBLT:
-		p = &Patblt{}
-
-	case ORDER_TYPE_SCRBLT:
-		p = &Scrblt{}
-
-	//case ORDER_TYPE_DRAWNINEGRID:
-
-	//case ORDER_TYPE_MULTI_DRAWNINEGRID:
-
-	case ORDER_TYPE_LINETO:
-		p = &LineTo{}
-
-	case ORDER_TYPE_OPAQUERECT:
-		p = &OpaqueRect{}
-
-	case ORDER_TYPE_SAVEBITMAP:
-		p = &SaveBitmap{}
-
-	case ORDER_TYPE_MEMBLT:
-		p = &Memblt{}
-
-	case ORDER_TYPE_MEM3BLT:
-		p = &Mem3blt{}
-
-	//case ORDER_TYPE_MULTIDSTBLT:
-
-	//case ORDER_TYPE_MULTIPATBLT:
-
-	//case ORDER_TYPE_MULTISCRBLT:
-
-	//case ORDER_TYPE_MULTIOPAQUERECT:
-
-	//case ORDER_TYPE_FAST_INDEX:
-
-	case ORDER_TYPE_POLYGON_SC:
-		p = &PolygonSc{}
-
-	case ORDER_TYPE_POLYGON_CB:
-		p = &PolygonCb{}
-
-	case ORDER_TYPE_POLYLINE:
-		p = &Polyline{}
-
-	//case ORDER_TYPE_FAST_GLYPH:
-
-	case ORDER_TYPE_ELLIPSE_SC:
-		p = &EllipeSc{}
-
-	case ORDER_TYPE_ELLIPSE_CB:
-		p = &EllipeCb{}
-
-	case ORDER_TYPE_TEXT2:
-		p = &GlayphIndex{}
-	default:
-		slog.Error("processPrimaryOrder", "orderType", orderType)
-		return errors.New("Not Support order type")
-	}
-	if p != nil {
-		if err := p.Unpack(r, present, delta); err != nil {
-			return err
-		}
-	}
-
-	o.Primary.Data = p
-	return nil
-}
-func readOrderCoord(r io.Reader, coord *int32, delta bool) {
-	if delta {
-		change, _ := core.ReadUInt8(r)
-		*coord += int32(int8(change))
-	} else {
-		change, _ := core.ReadUint16LE(r)
-		*coord = int32(int16(change))
-	}
-}
-
-type Dstblt struct {
-	x      int32
-	y      int32
-	cx     int32
-	cy     int32
-	opcode uint8
-}
-
-func (d *Dstblt) Type() int {
-	return ORDER_TYPE_DSTBLT
-}
-func (d *Dstblt) Unpack(r io.Reader, present uint32, delta bool) error {
-	slog.Debug("Dstblt Order")
-	if present&0x01 != 0 {
-		readOrderCoord(r, &d.x, delta)
-	}
-	if present&0x02 != 0 {
-		readOrderCoord(r, &d.y, delta)
-	}
-	if present&0x04 != 0 {
-		readOrderCoord(r, &d.cx, delta)
-	}
-	if present&0x08 != 0 {
-		readOrderCoord(r, &d.cy, delta)
-	}
-	if present&0x10 != 0 {
-		d.opcode, _ = core.ReadUInt8(r)
-	}
-	return nil
-}
-
-type Patblt struct {
-	x        int32
-	y        int32
-	cx       int32
-	cy       int32
-	opcode   uint8
-	bgcolour [4]uint8
-	fgcolour [4]uint8
-	brush    Brush
-}
-
-func (d *Patblt) Type() int {
-	return ORDER_TYPE_PATBLT
-}
-func (d *Patblt) Unpack(r io.Reader, present uint32, delta bool) error {
-	slog.Debug("Patblt Order")
-	if present&0x01 != 0 {
-		readOrderCoord(r, &d.x, delta)
-	}
-	if present&0x02 != 0 {
-		readOrderCoord(r, &d.y, delta)
-	}
-	if present&0x04 != 0 {
-		readOrderCoord(r, &d.cx, delta)
-	}
-	if present&0x08 != 0 {
-		readOrderCoord(r, &d.cy, delta)
-	}
-	if present&0x10 != 0 {
-		d.opcode, _ = core.ReadUInt8(r)
-	}
-	if present&0x0020 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.bgcolour[0], d.bgcolour[1], d.bgcolour[2], d.bgcolour[3] = b, g, r, a
-	}
-	if present&0x0040 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.fgcolour[0], d.fgcolour[1], d.fgcolour[2], d.fgcolour[3] = b, g, r, a
-	}
-	d.brush.updateBrush(r, present>>7)
-
-	return nil
-}
-
-type Brush struct {
-	X     uint8
-	Y     uint8
-	Style uint8
-	Hatch uint8
-	Data  []byte
-}
-
-func (b *Brush) updateBrush(r io.Reader, present uint32) {
-	if present&1 != 0 {
-		b.X, _ = core.ReadUInt8(r)
-	}
-
-	if present&2 != 0 {
-		b.Y, _ = core.ReadUInt8(r)
-	}
-
-	if present&4 != 0 {
-		b.Style, _ = core.ReadUInt8(r)
-	}
-
-	if present&8 != 0 {
-		b.Hatch, _ = core.ReadUInt8(r)
-	}
-
-	if present&16 != 0 {
-		data, _ := core.ReadBytes(7, r)
-		b.Data = make([]byte, 0, 8)
-		b.Data = append(b.Data, b.Hatch)
-		b.Data = append(b.Data, data...)
-	}
-}
-
-type Scrblt struct {
-	X      int32
-	Y      int32
-	Cx     int32
-	Cy     int32
-	Opcode uint8
-	Srcx   int32
-	Srcy   int32
-}
-
-func (d *Scrblt) Type() int {
-	return ORDER_TYPE_SCRBLT
-}
-
-var d Scrblt
-
-func (d1 *Scrblt) Unpack(r io.Reader, present uint32, delta bool) error {
-	slog.Debug("Scrblt Order")
-	if present&0x0001 != 0 {
-		readOrderCoord(r, &d.X, delta)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.Y, delta)
-	}
-	if present&0x0004 != 0 {
-		readOrderCoord(r, &d.Cx, delta)
-	}
-	if present&0x0008 != 0 {
-		readOrderCoord(r, &d.Cy, delta)
-	}
-	if present&0x0010 != 0 {
-		d.Opcode, _ = core.ReadUInt8(r)
-	}
-	if present&0x0020 != 0 {
-		readOrderCoord(r, &d.Srcx, delta)
-	}
-	if present&0x0040 != 0 {
-		readOrderCoord(r, &d.Srcy, delta)
-	}
-	*d1 = d
-	return nil
-}
-
-type LineTo struct {
-	Mixmode  uint16
-	Startx   int32
-	Starty   int32
-	Endx     int32
-	Endy     int32
-	Bgcolour [4]uint8
-	Opcode   uint8
-	Pen      Pen
-}
-
-func (d *LineTo) Type() int {
-	return ORDER_TYPE_LINETO
-}
-func (d *LineTo) Unpack(r io.Reader, present uint32, delta bool) error {
-	slog.Debug("LineTo Order")
-	if present&0x0001 != 0 {
-		d.Mixmode, _ = core.ReadUint16LE(r)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.Startx, delta)
-	}
-	if present&0x0004 != 0 {
-		readOrderCoord(r, &d.Starty, delta)
-	}
-	if present&0x008 != 0 {
-		readOrderCoord(r, &d.Endx, delta)
-	}
-	if present&0x0010 != 0 {
-		readOrderCoord(r, &d.Endy, delta)
-	}
-	if present&0x0020 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.Bgcolour[0], d.Bgcolour[1], d.Bgcolour[2], d.Bgcolour[3] = b, g, r, a
-	}
-	if present&0x0040 != 0 {
-		d.Opcode, _ = core.ReadUInt8(r)
-	}
-
-	d.Pen.updatePen(r, present>>7)
-
-	return nil
-}
-
-type Pen struct {
-	Style  uint8
-	Width  uint8
-	Colour [4]uint8
-}
-
-func (d *Pen) updatePen(r io.Reader, present uint32) {
-	if present&1 != 0 {
-		d.Style, _ = core.ReadUInt8(r)
-	}
-
-	if present&2 != 0 {
-		d.Width, _ = core.ReadUInt8(r)
-	}
-
-	if present&4 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.Colour[0], d.Colour[1], d.Colour[2], d.Colour[3] = b, g, r, a
-	}
-}
-
-type OpaqueRect struct {
-	X      int32
-	Y      int32
-	Cx     int32
-	Cy     int32
-	Colour [4]uint8
-}
-
-func (d *OpaqueRect) Type() int {
-	return ORDER_TYPE_OPAQUERECT
-}
-func (d *OpaqueRect) Unpack(r io.Reader, present uint32, delta bool) error {
-	slog.Debug("OpaqueRect Order")
-	if present&0x0001 != 0 {
-		readOrderCoord(r, &d.X, delta)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.Y, delta)
-	}
-	if present&0x0004 != 0 {
-		readOrderCoord(r, &d.Cx, delta)
-	}
-	if present&0x0008 != 0 {
-		readOrderCoord(r, &d.Cy, delta)
-	}
-	if present&0x0010 != 0 {
-		i, _ := core.ReadUInt8(r)
-		d.Colour[0] = i
-	}
-	if present&0x0020 != 0 {
-		i, _ := core.ReadUInt8(r)
-		d.Colour[1] = i
-	}
-	if present&0x0040 != 0 {
-		i, _ := core.ReadUInt8(r)
-		d.Colour[2] = i
-	}
-	return nil
-}
-
-type SaveBitmap struct {
-	Offset uint32
-	Left   int32
-	Top    int32
-	Right  int32
-	Bottom int32
-	action uint8
-}
-
-func (d *SaveBitmap) Type() int {
-	return ORDER_TYPE_SAVEBITMAP
-}
-func (d *SaveBitmap) Unpack(r io.Reader, present uint32, delta bool) error {
-	if present&0x0001 != 0 {
-		d.Offset, _ = core.ReadUInt32LE(r)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.Left, delta)
-	}
-	if present&0x0004 != 0 {
-		readOrderCoord(r, &d.Top, delta)
-	}
-	if present&0x0008 != 0 {
-		readOrderCoord(r, &d.Right, delta)
-	}
-	if present&0x0010 != 0 {
-		readOrderCoord(r, &d.Bottom, delta)
-	}
-	if present&0x0020 != 0 {
-		d.action, _ = core.ReadUInt8(r)
-	}
-	return nil
-}
-
-type Memblt struct {
-	ColourTable uint8
-	CacheId     uint8
-	X           int32
-	Y           int32
-	Cx          int32
-	Cy          int32
-	Opcode      uint8
-	Srcx        int32
-	Srcy        int32
-	CacheIdx    uint16
-}
-
-func (d *Memblt) Type() int {
-	return ORDER_TYPE_MEMBLT
-}
-func (d *Memblt) Unpack(r io.Reader, present uint32, delta bool) error {
-	if present&0x0001 != 0 {
-		d.CacheId, _ = core.ReadUInt8(r)
-		d.ColourTable, _ = core.ReadUInt8(r)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.X, delta)
-	}
-	if present&0x0004 != 0 {
-		readOrderCoord(r, &d.Y, delta)
-	}
-	if present&0x0008 != 0 {
-		readOrderCoord(r, &d.Cx, delta)
-	}
-	if present&0x0010 != 0 {
-		readOrderCoord(r, &d.Cy, delta)
-	}
-	if present&0x0020 != 0 {
-		d.Opcode, _ = core.ReadUInt8(r)
-	}
-	if present&0x0040 != 0 {
-		readOrderCoord(r, &d.Srcx, delta)
-	}
-	if present&0x0080 != 0 {
-		readOrderCoord(r, &d.Srcy, delta)
-	}
-	if present&0x0100 != 0 {
-		d.CacheIdx, _ = core.ReadUint16LE(r)
-	}
-	return nil
-}
-
-type Mem3blt struct {
-	ColourTable uint8
-	CacheId     uint8
-	X           int32
-	Y           int32
-	Cx          int32
-	Cy          int32
-	Opcode      uint8
-	Srcx        int32
-	Srcy        int32
-	Bgcolour    [4]uint8
-	Fgcolour    [4]uint8
-	Brush       Brush
-	CacheIdx    uint16
-}
-
-func (d *Mem3blt) Type() int {
-	return ORDER_TYPE_MEM3BLT
-}
-func (d *Mem3blt) Unpack(r io.Reader, present uint32, delta bool) error {
-	if present&0x000001 != 0 {
-		d.CacheId, _ = core.ReadUInt8(r)
-		d.ColourTable, _ = core.ReadUInt8(r)
-	}
-	if present&0x000002 != 0 {
-		readOrderCoord(r, &d.X, delta)
-	}
-	if present&0x000004 != 0 {
-		readOrderCoord(r, &d.Y, delta)
-	}
-	if present&0x000008 != 0 {
-		readOrderCoord(r, &d.Cx, delta)
-	}
-	if present&0x000010 != 0 {
-		readOrderCoord(r, &d.Cy, delta)
-	}
-	if present&0x000020 != 0 {
-		d.Opcode, _ = core.ReadUInt8(r)
-	}
-	if present&0x000040 != 0 {
-		readOrderCoord(r, &d.Srcx, delta)
-	}
-	if present&0x000080 != 0 {
-		readOrderCoord(r, &d.Srcy, delta)
-	}
-	if present&0x000100 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.Bgcolour[0], d.Bgcolour[1], d.Bgcolour[2], d.Bgcolour[3] = b, g, r, a
-	}
-	if present&0x000200 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.Fgcolour[0], d.Fgcolour[1], d.Fgcolour[2], d.Fgcolour[3] = b, g, r, a
-	}
-	d.Brush.updateBrush(r, present>>10)
-	if present&0x008000 != 0 {
-		d.CacheIdx, _ = core.ReadUint16LE(r)
-	}
-	if present&0x010000 != 0 {
-		core.ReadUint16LE(r)
-	}
-
-	return nil
-}
 
-type PolygonSc struct {
-	X        int32
-	Y        int32
-	Opcode   uint8
-	Fillmode uint8
-	Fgcolour [4]uint8
-	Npoints  uint8
-	Points   []Point
-}
-
-type Point struct {
-	X int32
-	Y int32
-}
+// ---------------------------------------------------------------------------
+// Low level reader with sticky error
+// ---------------------------------------------------------------------------
 
-func (d *PolygonSc) Type() int {
-	return ORDER_TYPE_POLYGON_SC
+type orderReader struct {
+	b   []byte
+	p   int
+	err error
 }
-func (d *PolygonSc) Unpack(r io.Reader, present uint32, delta bool) error {
-	if present&0x0001 != 0 {
-		readOrderCoord(r, &d.X, delta)
-	}
-	if present&0x0002 != 0 {
-		readOrderCoord(r, &d.Y, delta)
-	}
-	if present&0x0004 != 0 {
-		d.Opcode, _ = core.ReadUInt8(r)
-	}
-	if present&0x0008 != 0 {
-		d.Fillmode, _ = core.ReadUInt8(r)
-	}
-	if present&0x0010 != 0 {
-		b, g, r, a := updateReadColorRef(r)
-		d.Fgcolour[0], d.Fgcolour[1], d.Fgcolour[2], d.Fgcolour[3] = b, g, r, a
-	}
-	if present&0x0020 != 0 {
-		d.Npoints, _ = core.ReadUInt8(r)
-		d.Points = make([]Point, 0, d.Npoints+1)
-	}
-	if present&0x0040 != 0 {
-		size, _ := core.ReadUInt8(r)
-		data, _ := core.ReadBytes(int(size), r)
-		d.Points = append(d.Points, Point{d.X, d.Y})
-		var flags uint8
-		r = bytes.NewReader(data)
-		for i := 1; i <= int(d.Npoints); i++ {
-			var p Point
-			if (i-1)%4 == 0 {
-				flags, _ = core.ReadUInt8(r)
-			}
-			if (^flags)&0x80 != 0 {
-				p.X = parseDelta(r)
-			}
-			if (^flags)&0x40 != 0 {
-				p.Y = parseDelta(r)
-			}
-			flags <<= 2
-		}
-	}
 
-	return nil
-}
+func (r *orderReader) remaining() int { return len(r.b) - r.p }
 
-func parseDelta(r io.Reader) (v int32) {
-	b, _ := core.ReadUInt8(r)
-	if b&0x40 != 0 {
-		v = int32(b) | (^0x3F)
-	} else {
-		v = int32(b & 0x3F)
+func (r *orderReader) fail(err error) {
+	if r.err == nil {
+		r.err = err
 	}
-	if b&0x80 != 0 {
-		b, _ := core.ReadUInt8(r)
-		v = (v << 8) | int32(b)
-	}
-	return
-}
-
-type PolygonCb struct {
-}
-
-func (d *PolygonCb) Type() int {
-	return ORDER_TYPE_POLYGON_CB
-}
-func (d *PolygonCb) Unpack(r io.Reader, present uint32, delta bool) error {
-	return nil
-}
-
-type Polyline struct {
-}
-
-func (d *Polyline) Type() int {
-	return ORDER_TYPE_POLYLINE
-}
-func (d *Polyline) Unpack(r io.Reader, present uint32, delta bool) error {
-	return nil
-}
-
-type EllipeSc struct {
-}
-
-func (d *EllipeSc) Type() int {
-	return ORDER_TYPE_ELLIPSE_SC
-}
-func (d *EllipeSc) Unpack(r io.Reader, present uint32, delta bool) error {
-	return nil
-}
-
-type EllipeCb struct {
 }
 
-func (d *EllipeCb) Type() int {
-	return ORDER_TYPE_ELLIPSE_CB
-}
-func (d *EllipeCb) Unpack(r io.Reader, present uint32, delta bool) error {
-	return nil
-}
-
-type GlayphIndex struct {
-}
-
-func (d *GlayphIndex) Type() int {
-	return ORDER_TYPE_TEXT2
-}
-func (d *GlayphIndex) Unpack(r io.Reader, present uint32, delta bool) error {
-	return nil
-}
-
-/*Secondary*/
-func (s *Secondary) updateCacheBitmapOrder(r io.Reader, compressed bool, flags uint16) {
-	var cb CacheBitmapOrder
-	cb.cacheId, _ = core.ReadUInt8(r)
-	core.ReadUInt8(r)
-	cb.bitmapWidth, _ = core.ReadUInt8(r)
-	cb.bitmapHeight, _ = core.ReadUInt8(r)
-	cb.bitmapBpp, _ = core.ReadUInt8(r)
-	bitmapLength, _ := core.ReadUint16LE(r)
-	cb.cacheIndex, _ = core.ReadUint16LE(r)
-	var bitmapComprHdr []byte
-	if compressed {
-		if (flags & NO_BITMAP_COMPRESSION_HDR) == 0 {
-			bitmapComprHdr, _ = core.ReadBytes(8, r)
-			bitmapLength -= 8
-		}
+func (r *orderReader) need(n int) bool {
+	if r.err != nil {
+		return false
 	}
-	cb.bitmapComprHdr = bitmapComprHdr
-	cb.bitmapDataStream, _ = core.ReadBytes(int(bitmapLength), r)
-	cb.bitmapLength = bitmapLength
-
-}
-
-type CacheBitmapOrder struct {
-	cacheId          uint8
-	bitmapBpp        uint8
-	bitmapWidth      uint8
-	bitmapHeight     uint8
-	bitmapLength     uint16
-	cacheIndex       uint16
-	bitmapComprHdr   []byte
-	bitmapDataStream []byte
-}
-
-func getCbV2Bpp(bpp uint32) (b uint32) {
-	switch bpp {
-	case 3:
-		b = 8
-	case 4:
-		b = 16
-	case 5:
-		b = 24
-	case 6:
-		b = 32
-	default:
-		b = 0
+	if n < 0 || r.p+n > len(r.b) {
+		r.fail(io.ErrUnexpectedEOF)
+		return false
 	}
-	return
-}
-
-type CacheBitmapV2Order struct {
-	cacheId            uint32
-	flags              uint32
-	key1               uint32
-	key2               uint32
-	bitmapBpp          uint32
-	bitmapWidth        uint8
-	bitmapHeight       uint8
-	bitmapLength       uint16
-	cacheIndex         uint32
-	compressed         bool
-	cbCompFirstRowSize uint16
-	cbCompMainBodySize uint16
-	cbScanWidth        uint16
-	cbUncompressedSize uint16
-	bitmapDataStream   []byte
+	return true
 }
-
-func (s *Secondary) updateCacheBitmapV2Order(r io.Reader, compressed bool, flags uint16) {
-	var cb CacheBitmapV2Order
-	cb.cacheId = uint32(flags) & 0x0003
-	cb.flags = (uint32(flags) & 0xFF80) >> 7
-	bitsPerPixelId := (uint32(flags) & 0x0078) >> 3
-	cb.bitmapBpp = getCbV2Bpp(bitsPerPixelId)
-
-	if cb.flags&CBR2_PERSISTENT_KEY_PRESENT != 0 {
-		cb.key1, _ = core.ReadUInt32LE(r)
-		cb.key2, _ = core.ReadUInt32LE(r)
-	}
-
-	if cb.flags&CBR2_HEIGHT_SAME_AS_WIDTH != 0 {
-		cb.bitmapWidth, _ = core.ReadUInt8(r)
-		cb.bitmapHeight = cb.bitmapWidth
-	} else {
-		cb.bitmapWidth, _ = core.ReadUInt8(r)
-		cb.bitmapHeight, _ = core.ReadUInt8(r)
-	}
-
-	bitmapLength, _ := core.ReadUint16LE(r)
-	cacheIndex, _ := core.ReadUInt8(r)
 
-	if cb.flags&CBR2_DO_NOT_CACHE != 0 {
-		cb.cacheIndex = 0x7FFF
-	} else {
-		cb.cacheIndex = uint32(cacheIndex)
+func (r *orderReader) u8() uint8 {
+	if !r.need(1) {
+		return 0
 	}
-
-	if compressed {
-		if cb.flags&CBR2_NO_BITMAP_COMPRESSION_HDR == 0 {
-			cb.cbCompFirstRowSize, _ = core.ReadUint16LE(r)
-			cb.cbCompMainBodySize, _ = core.ReadUint16LE(r)
-			cb.cbScanWidth, _ = core.ReadUint16LE(r)
-			cb.cbUncompressedSize, _ = core.ReadUint16LE(r)
-			bitmapLength = cb.cbCompMainBodySize
-		}
-	}
-
-	cb.bitmapDataStream, _ = core.ReadBytes(int(bitmapLength), r)
-	cb.bitmapLength = bitmapLength
-	cb.compressed = compressed
-
-}
-
-type CacheBitmapV3Order struct {
-	cacheId    uint32
-	bpp        uint32
-	flags      uint32
-	cacheIndex uint16
-	key1       uint32
-	key2       uint32
-	bitmapData BitmapDataEx
-}
-type BitmapDataEx struct {
-	bpp     uint8
-	codecID uint8
-	width   uint16
-	height  uint16
-	length  uint32
-	data    []byte
-}
-
-func (s *Secondary) updateCacheBitmapV3Order(r io.Reader, flags uint16) {
-	var cb CacheBitmapV3Order
-
-	cb.cacheId = uint32(flags) & 0x00000003
-	cb.flags = (uint32(flags) & 0x0000FF80) >> 7
-	bitsPerPixelId := (uint32(flags) & 0x00000078) >> 3
-	cb.bpp = getCbV2Bpp(bitsPerPixelId)
-
-	cacheIndex, _ := core.ReadUint16LE(r)
-	cb.cacheIndex = cacheIndex
-	cb.key1, _ = core.ReadUInt32LE(r)
-	cb.key2, _ = core.ReadUInt32LE(r)
-
-	bitmapData := &cb.bitmapData
-	bitmapData.bpp, _ = core.ReadUInt8(r)
-	core.ReadUInt8(r)
-	core.ReadUInt8(r)
-	bitmapData.codecID, _ = core.ReadUInt8(r)
-	bitmapData.width, _ = core.ReadUint16LE(r)
-	bitmapData.height, _ = core.ReadUint16LE(r)
-	new_len, _ := core.ReadUInt32LE(r)
-
-	bitmapData.data, _ = core.ReadBytes(int(new_len), r)
-	bitmapData.length = new_len
-
-}
-
-type CacheColorTableOrder struct {
-	cacheIndex   uint8
-	numberColors uint16
-	colorTable   [256 * 4]uint8
+	v := r.b[r.p]
+	r.p++
+	return v
 }
-
-func (s *Secondary) updateCacheColorTableOrder(r io.Reader, flags uint16) {
-	var cb CacheColorTableOrder
-	cb.cacheIndex, _ = core.ReadUInt8(r)
-	cb.numberColors, _ = core.ReadUint16LE(r)
 
-	if cb.numberColors != 256 {
-		/* This field MUST be set to 256 */
-		return
+func (r *orderReader) u16() uint16 {
+	if !r.need(2) {
+		return 0
 	}
-
-	for i := 0; i < int(cb.numberColors)*4; i++ {
-		cb.colorTable[i], cb.colorTable[i+1], cb.colorTable[i+2], cb.colorTable[i+3] = updateReadColorRef(r)
-	}
-}
-func updateReadColorRef(r io.Reader) (uint8, uint8, uint8, uint8) {
-	blue, _ := core.ReadUInt8(r)
-	green, _ := core.ReadUInt8(r)
-	red, _ := core.ReadUInt8(r)
-	core.ReadUInt8(r)
-
-	return blue, green, red, 255
+	v := binary.LittleEndian.Uint16(r.b[r.p:])
+	r.p += 2
+	return v
 }
 
-type CacheGlyphOrder struct {
-	cacheId uint8
-	nglyphs uint8
-	glyphs  []CacheGlyph
-}
-type CacheGlyph struct {
-	character uint16
-	offset    uint16
-	baseline  uint16
-	width     uint16
-	height    uint16
-	datasize  int
-	data      []uint8
-}
-
-func (s *Secondary) updateCacheGlyphOrder(r io.Reader, flags uint16) {
-	var cb CacheGlyphOrder
-
-	cb.cacheId, _ = core.ReadUInt8(r)
-	cb.nglyphs, _ = core.ReadUInt8(r)
-	cb.glyphs = make([]CacheGlyph, 0, cb.nglyphs)
+func (r *orderReader) i16() int16 { return int16(r.u16()) }
 
-	for i := 0; i < int(cb.nglyphs); i++ {
-		var c CacheGlyph
-		c.character, _ = core.ReadUint16LE(r)
-		c.offset, _ = core.ReadUint16LE(r)
-		c.baseline, _ = core.ReadUint16LE(r)
-		c.width, _ = core.ReadUint16LE(r)
-		c.height, _ = core.ReadUint16LE(r)
-
-		c.datasize = int(c.height*((c.width+7)/8)+3) & ^3
-		c.data, _ = core.ReadBytes(c.datasize, r)
-
-		cb.glyphs = append(cb.glyphs, c)
+func (r *orderReader) u32() uint32 {
+	if !r.need(4) {
+		return 0
 	}
+	v := binary.LittleEndian.Uint32(r.b[r.p:])
+	r.p += 4
+	return v
 }
 
-type CacheBrushOrder struct {
-	index  uint8
-	bpp    uint8
-	cx     uint8
-	cy     uint8
-	style  uint8
-	length uint8
-	data   []uint8
-}
-
-func (s *Secondary) updateCacheBrushOrder(r io.Reader, flags uint16) {
-	var cb CacheBrushOrder
-	cb.index, _ = core.ReadUInt8(r)
-	cb.bpp, _ = core.ReadUInt8(r)
-	cb.cx, _ = core.ReadUInt8(r)
-	cb.cy, _ = core.ReadUInt8(r)
-	cb.style, _ = core.ReadUInt8(r)
-	cb.length, _ = core.ReadUInt8(r)
-	if cb.cx == 8 && cb.cy == 8 {
-		if cb.bpp == 1 {
-			for i := 7; i >= 0; i-- {
-				cb.data[i], _ = core.ReadUInt8(r)
-			}
-		} else {
-			bpp := int(cb.bpp) - 2
-			if int(cb.length) == 16+4*bpp {
-				/* compressed brush */
-				data, _ := core.ReadBytes(int(cb.length), r)
-				cb.data = update_decompress_brush(data, bpp)
-			} else {
-				/* uncompressed brush */
-				scanline := 8 * 8 * bpp
-				cb.data, _ = core.ReadBytes(scanline, r)
-			}
-		}
+// color reads a 3-byte COLOR_FIELD (B, G, R) into a 0x00RRGGBB value whose
+// little-endian memory representation is B,G,R.
+func (r *orderReader) color() uint32 {
+	if !r.need(3) {
+		return 0
 	}
+	b0, b1, b2 := r.b[r.p], r.b[r.p+1], r.b[r.p+2]
+	r.p += 3
+	return uint32(b0) | uint32(b1)<<8 | uint32(b2)<<16
 }
-func update_decompress_brush(in []uint8, bpp int) []uint8 {
-	var pal_index, in_index, shift int
 
-	pal := in[16:]
-	out := make([]uint8, 8*8*bpp)
-	/* read it bottom up */
-	for y := 7; y >= 0; y-- {
-		/* 2 bytes per row */
-		x := 0
-		for range 2 {
-			/* 4 pixels per byte */
-			shift = 6
-			for shift >= 0 {
-				pal_index = int((in[in_index] >> shift) & 3)
-				/* size of palette entries depends on bpp */
-				for i := range bpp {
-					out[(y*8+x)*bpp+i] = pal[pal_index*bpp+i]
-				}
-				x++
-				shift -= 2
-			}
-			in_index++
-		}
+func (r *orderReader) bytes(n int) []byte {
+	if !r.need(n) {
+		return nil
 	}
-
+	out := r.b[r.p : r.p+n]
+	r.p += n
 	return out
 }
 
-/*Primary*/
-type Bounds struct {
-	left   int32
-	top    int32
-	right  int32
-	bottom int32
+func (r *orderReader) skip(n int) {
+	if n < 0 {
+		r.fail(fmt.Errorf("negative skip %d", n))
+		return
+	}
+	if r.need(n) {
+		r.p += n
+	}
 }
-type OrderInfo struct {
-	controlFlags     uint32
-	orderType        uint32
-	fieldFlags       uint32
-	boundsFlags      uint32
-	bounds           Bounds
-	deltaCoordinates bool
+
+// delta reads the "2-byte signed" variable-length value used by delta point
+// lists (MS-RDPEGDI / FreeRDP update_read_2byte_signed): bit 7 of the first
+// byte = continuation (second byte follows), bit 6 = sign; the magnitude is
+// the low 6 bits (shifted left 8 and OR'd with the second byte).
+func (r *orderReader) delta() int32 {
+	first := r.u8()
+	if r.err != nil {
+		return 0
+	}
+	v := int32(first & 0x3F)
+	if first&0x80 != 0 {
+		v = (v << 8) | int32(r.u8())
+	}
+	if first&0x40 != 0 {
+		v = -v
+	}
+	return v
+}
+
+// twoByteUnsigned reads the variable-length "2-byte unsigned" encoding used
+// by CACHE_BITMAP_V2 (bit 7 of the first byte = continuation).
+func (r *orderReader) twoByteUnsigned() uint16 {
+	first := r.u8()
+	if r.err != nil {
+		return 0
+	}
+	if first&0x80 != 0 {
+		second := r.u8()
+		return uint16(first&0x7F)<<8 | uint16(second)
+	}
+	return uint16(first & 0x7F)
+}
+
+// fourByteUnsigned reads the variable-length "4-byte unsigned" encoding used
+// by CACHE_BITMAP_V2 (top 2 bits of the first byte = number of extra bytes).
+func (r *orderReader) fourByteUnsigned() uint32 {
+	first := r.u8()
+	if r.err != nil {
+		return 0
+	}
+	switch first >> 6 {
+	case 0:
+		return uint32(first & 0x3F)
+	case 1:
+		return uint32(first&0x3F)<<8 | uint32(r.u8())
+	case 2:
+		hi := uint32(first&0x3F) << 16
+		return hi | uint32(r.u8())<<8 | uint32(r.u8())
+	default:
+		hi := uint32(first&0x3F) << 24
+		return hi | uint32(r.u8())<<16 | uint32(r.u8())<<8 | uint32(r.u8())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Decoder (holds cross-order state)
+// ---------------------------------------------------------------------------
+
+// OrderDecoder keeps the state that persists between drawing orders: the
+// current order type (TS_TYPE_CHANGE omitted), the current clip bounds, and
+// the previous value of every field of every order type (delta coordinates
+// and omitted-field semantics are relative to these).
+type OrderDecoder struct {
+	orderType uint8
+	bounds    OrderBounds
+
+	dstBlt     DstBltOrder
+	patBlt     PatBltOrder
+	scrBlt     ScrBltOrder
+	opaqueRect OpaqueRectOrder
+	memBlt     MemBltOrder
+	mem3Blt    Mem3BltOrder
+	lineTo     LineToOrder
+	saveBitmap SaveBitmapOrder
+	polyline   PolylineOrder
+	polygonSC  PolygonSCOrder
+	polygonCB  PolygonCBOrder
+	ellipseSC  EllipseSCOrder
+	ellipseCB  EllipseCBOrder
+	glyphIndex GlyphIndexOrder
+}
+
+// fieldBytes returns the number of fieldFlags bytes for a primary order type.
+func primaryOrderFieldBytes(orderType uint8) (uint8, bool) {
+	switch orderType {
+	case ORDER_TYPE_DSTBLT:
+		return 1, true
+	case ORDER_TYPE_PATBLT:
+		return 2, true
+	case ORDER_TYPE_SCRBLT:
+		return 1, true
+	case ORDER_TYPE_DRAW_NINE_GRID:
+		return 1, true
+	case ORDER_TYPE_MULTI_DRAW_NINE_GRID:
+		return 1, true
+	case ORDER_TYPE_LINE_TO:
+		return 2, true
+	case ORDER_TYPE_OPAQUE_RECT:
+		return 1, true
+	case ORDER_TYPE_SAVE_BITMAP:
+		return 1, true
+	case ORDER_TYPE_MEMBLT:
+		return 2, true
+	case ORDER_TYPE_MEM3BLT:
+		return 3, true
+	case ORDER_TYPE_MULTI_DSTBLT:
+		return 1, true
+	case ORDER_TYPE_MULTI_PATBLT:
+		return 2, true
+	case ORDER_TYPE_MULTI_SCRBLT:
+		return 2, true
+	case ORDER_TYPE_MULTI_OPAQUE_RECT:
+		return 2, true
+	case ORDER_TYPE_FAST_INDEX:
+		return 2, true
+	case ORDER_TYPE_POLYGON_SC:
+		return 1, true
+	case ORDER_TYPE_POLYGON_CB:
+		return 2, true
+	case ORDER_TYPE_POLYLINE:
+		return 1, true
+	case ORDER_TYPE_FAST_GLYPH:
+		return 2, true
+	case ORDER_TYPE_ELLIPSE_SC:
+		return 1, true
+	case ORDER_TYPE_ELLIPSE_CB:
+		return 2, true
+	case ORDER_TYPE_GLYPH_INDEX:
+		return 3, true
+	}
+	return 0, false
+}
+
+func (d *OrderDecoder) decodeOrder(r *orderReader) (OrderPdu, error) {
+	controlFlags := r.u8()
+	if r.err != nil {
+		return OrderPdu{}, r.err
+	}
+	o := OrderPdu{ControlFlags: controlFlags}
+	if controlFlags&TS_STANDARD == 0 {
+		o.Kind = OrderKindAltSec
+		o.Type = controlFlags >> 2
+		err := d.decodeAltSec(r, &o)
+		return o, err
+	}
+	if controlFlags&TS_SECONDARY != 0 {
+		o.Kind = OrderKindSecondary
+		err := d.decodeSecondary(r, &o)
+		return o, err
+	}
+	o.Kind = OrderKindPrimary
+	err := d.decodePrimary(r, &o)
+	return o, err
+}
+
+// --- primary ---------------------------------------------------------------
+
+// field presence bit for field number n (1-based).
+func hasField(present uint32, n uint8) bool { return present&(1<<(n-1)) != 0 }
+
+func (d *OrderDecoder) readCoord(r *orderReader, dst *int32, present uint32, n uint8, delta bool) {
+	if !hasField(present, n) {
+		return
+	}
+	if delta {
+		v := *dst + int32(int8(r.u8()))
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		*dst = v
+		return
+	}
+	*dst = int32(r.i16())
+}
+
+func (d *OrderDecoder) readU8(r *orderReader, dst *uint8, present uint32, n uint8) {
+	if hasField(present, n) {
+		*dst = r.u8()
+	}
+}
+
+func (d *OrderDecoder) readU16(r *orderReader, dst *uint16, present uint32, n uint8) {
+	if hasField(present, n) {
+		*dst = r.u16()
+	}
+}
+
+func (d *OrderDecoder) readU32(r *orderReader, dst *uint32, present uint32, n uint8) {
+	if hasField(present, n) {
+		*dst = r.u32()
+	}
+}
+
+func (d *OrderDecoder) readColor(r *orderReader, dst *uint32, present uint32, n uint8) {
+	if hasField(present, n) {
+		*dst = r.color()
+	}
+}
+
+// readBrush decodes the 5 brush fields selected by flags (ORDER_FIELD_01..05).
+func readBrush(r *orderReader, b *OrderBrush, flags uint8) {
+	if flags&0x01 != 0 {
+		b.X = r.u8()
+	}
+	if flags&0x02 != 0 {
+		b.Y = r.u8()
+	}
+	if flags&0x04 != 0 {
+		b.Style = r.u8()
+	}
+	if flags&0x08 != 0 {
+		b.Hatch = r.u8()
+	}
+	if b.Style&CACHED_BRUSH != 0 {
+		b.Index = b.Hatch
+		b.Bpp = bmfBpp(b.Style)
+		if b.Bpp == 0 {
+			b.Bpp = 1
+		}
+	} else {
+		b.Bpp = 1
+	}
+	if flags&0x10 != 0 {
+		// 7 bytes are read in reverse order; the 8th (lowest) byte is the
+		// hatch value itself.
+		var tmp [8]byte
+		for i := 7; i >= 1; i-- {
+			tmp[i] = r.u8()
+		}
+		tmp[0] = b.Hatch
+		b.Data = tmp
+		b.HasData = true
+		b.Bpp = 1
+	}
+}
+
+// bmfBpp maps a brush style carrying CACHED_BRUSH (low bits = BMF_* format
+// code) to a bit depth.
+func bmfBpp(style uint8) uint8 {
+	switch style &^ CACHED_BRUSH {
+	case BMF_1BPP:
+		return 1
+	case BMF_8BPP:
+		return 8
+	case BMF_16BPP:
+		return 16
+	case BMF_24BPP:
+		return 24
+	case BMF_32BPP:
+		return 32
+	}
+	return 0
+}
+
+// readDeltaPoints decodes a zero-bit-compressed delta point list (MS-RDPEGDI
+// "delta point list").
+func readDeltaPoints(r *orderReader, num int) []DeltaPoint {
+	if num <= 0 {
+		return nil
+	}
+	zeroBitsSize := (num + 3) / 4
+	zeroBits := r.bytes(zeroBitsSize)
+	if r.err != nil {
+		return nil
+	}
+	pts := make([]DeltaPoint, num)
+	var flags uint8
+	for i := 0; i < num; i++ {
+		if i%4 == 0 {
+			flags = zeroBits[i/4]
+		}
+		var p DeltaPoint
+		if flags&0x80 == 0 {
+			p.X = r.delta()
+		}
+		if flags&0x40 == 0 {
+			p.Y = r.delta()
+		}
+		flags <<= 2
+		pts[i] = p
+	}
+	return pts
+}
+
+func (d *OrderDecoder) decodePrimary(r *orderReader, o *OrderPdu) error {
+	flags := o.ControlFlags
+	if flags&TS_TYPE_CHANGE != 0 {
+		d.orderType = r.u8()
+		if r.err != nil {
+			return r.err
+		}
+	}
+	o.Type = d.orderType
+
+	fieldBytes, ok := primaryOrderFieldBytes(o.Type)
+	if !ok {
+		return fmt.Errorf("unsupported primary order type 0x%02x", o.Type)
+	}
+	// fieldFlags byte count is reduced by zero-byte indicators.
+	nb := int(fieldBytes)
+	if flags&TS_ZERO_FIELD_BYTE_BIT0 != 0 {
+		nb--
+	}
+	if flags&TS_ZERO_FIELD_BYTE_BIT1 != 0 {
+		if nb > 1 {
+			nb -= 2
+		} else {
+			nb = 0
+		}
+	}
+	if nb < 0 {
+		nb = 0
+	}
+	var present uint32
+	for i := 0; i < nb; i++ {
+		present |= uint32(r.u8()) << (8 * i)
+	}
+	if r.err != nil {
+		return r.err
+	}
+
+	if flags&TS_BOUNDS != 0 {
+		if flags&TS_ZERO_BOUNDS_DELTAS == 0 {
+			d.readBounds(r)
+			if r.err != nil {
+				return r.err
+			}
+		}
+		o.Bounds = d.bounds
+		o.HasBounds = true
+	}
+
+	delta := flags&TS_DELTA_COORDINATES != 0
+
+	switch o.Type {
+	case ORDER_TYPE_DSTBLT:
+		s := &d.dstBlt
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Width, present, 3, delta)
+		d.readCoord(r, &s.Height, present, 4, delta)
+		d.readU8(r, &s.Rop, present, 5)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_PATBLT:
+		s := &d.patBlt
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Width, present, 3, delta)
+		d.readCoord(r, &s.Height, present, 4, delta)
+		d.readU8(r, &s.Rop, present, 5)
+		d.readColor(r, &s.BackColor, present, 6)
+		d.readColor(r, &s.ForeColor, present, 7)
+		readBrush(r, &s.Brush, uint8((present>>7)&0x1F))
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_SCRBLT:
+		s := &d.scrBlt
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Width, present, 3, delta)
+		d.readCoord(r, &s.Height, present, 4, delta)
+		d.readU8(r, &s.Rop, present, 5)
+		d.readCoord(r, &s.XSrc, present, 6, delta)
+		d.readCoord(r, &s.YSrc, present, 7, delta)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_OPAQUE_RECT:
+		s := &d.opaqueRect
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Width, present, 3, delta)
+		d.readCoord(r, &s.Height, present, 4, delta)
+		// The color is split over three 1-byte fields (5, 6, 7).
+		if hasField(present, 5) {
+			b := r.u8()
+			s.Color = (s.Color & 0x00FFFF00) | uint32(b)
+		}
+		if hasField(present, 6) {
+			b := r.u8()
+			s.Color = (s.Color & 0x00FF00FF) | uint32(b)<<8
+		}
+		if hasField(present, 7) {
+			b := r.u8()
+			s.Color = (s.Color & 0x0000FFFF) | uint32(b)<<16
+		}
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_MEMBLT:
+		s := &d.memBlt
+		var cacheID uint16
+		if hasField(present, 1) {
+			cacheID = r.u16()
+		} else {
+			cacheID = uint16(s.CacheID) | uint16(s.ColorIndex)<<8
+		}
+		s.ColorIndex = uint8(cacheID >> 8)
+		s.CacheID = uint8(cacheID)
+		d.readCoord(r, &s.Left, present, 2, delta)
+		d.readCoord(r, &s.Top, present, 3, delta)
+		d.readCoord(r, &s.Width, present, 4, delta)
+		d.readCoord(r, &s.Height, present, 5, delta)
+		d.readU8(r, &s.Rop, present, 6)
+		d.readCoord(r, &s.XSrc, present, 7, delta)
+		d.readCoord(r, &s.YSrc, present, 8, delta)
+		d.readU16(r, &s.CacheIndex, present, 9)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_MEM3BLT:
+		s := &d.mem3Blt
+		var cacheID uint16
+		if hasField(present, 1) {
+			cacheID = r.u16()
+		} else {
+			cacheID = uint16(s.CacheID) | uint16(s.ColorIndex)<<8
+		}
+		s.ColorIndex = uint8(cacheID >> 8)
+		s.CacheID = uint8(cacheID)
+		d.readCoord(r, &s.Left, present, 2, delta)
+		d.readCoord(r, &s.Top, present, 3, delta)
+		d.readCoord(r, &s.Width, present, 4, delta)
+		d.readCoord(r, &s.Height, present, 5, delta)
+		d.readU8(r, &s.Rop, present, 6)
+		d.readCoord(r, &s.XSrc, present, 7, delta)
+		d.readCoord(r, &s.YSrc, present, 8, delta)
+		d.readColor(r, &s.BackColor, present, 9)
+		d.readColor(r, &s.ForeColor, present, 10)
+		readBrush(r, &s.Brush, uint8((present>>10)&0x1F))
+		d.readU16(r, &s.CacheIndex, present, 16)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_LINE_TO:
+		s := &d.lineTo
+		d.readU16(r, &s.BackMode, present, 1)
+		d.readCoord(r, &s.XStart, present, 2, delta)
+		d.readCoord(r, &s.YStart, present, 3, delta)
+		d.readCoord(r, &s.XEnd, present, 4, delta)
+		d.readCoord(r, &s.YEnd, present, 5, delta)
+		d.readColor(r, &s.BackColor, present, 6)
+		d.readU8(r, &s.Rop2, present, 7)
+		d.readU8(r, &s.PenStyle, present, 8)
+		d.readU8(r, &s.PenWidth, present, 9)
+		d.readColor(r, &s.PenColor, present, 10)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_SAVE_BITMAP:
+		s := &d.saveBitmap
+		d.readU32(r, &s.SavedBitmapPosition, present, 1)
+		d.readCoord(r, &s.Left, present, 2, delta)
+		d.readCoord(r, &s.Top, present, 3, delta)
+		d.readCoord(r, &s.Right, present, 4, delta)
+		d.readCoord(r, &s.Bottom, present, 5, delta)
+		d.readU8(r, &s.Operation, present, 6)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_POLYLINE:
+		s := &d.polyline
+		d.readCoord(r, &s.XStart, present, 1, delta)
+		d.readCoord(r, &s.YStart, present, 2, delta)
+		d.readU8(r, &s.Rop2, present, 3)
+		d.readU16(r, &s.PenWidth, present, 4)
+		d.readColor(r, &s.PenColor, present, 5)
+		var num int
+		if hasField(present, 6) {
+			num = int(r.u8())
+			if num > 255 {
+				num = 255
+			}
+		} else {
+			num = len(s.Points)
+		}
+		if hasField(present, 7) {
+			r.u8() // cbData (length of delta points in bytes), unused
+			s.Points = readDeltaPoints(r, num)
+		} else if num > len(s.Points) {
+			r.fail(fmt.Errorf("polyline numDeltaEntries %d > %d", num, len(s.Points)))
+		} else {
+			s.Points = s.Points[:num]
+		}
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_POLYGON_SC:
+		s := &d.polygonSC
+		d.readCoord(r, &s.XStart, present, 1, delta)
+		d.readCoord(r, &s.YStart, present, 2, delta)
+		d.readU8(r, &s.Rop2, present, 3)
+		d.readU8(r, &s.FillMode, present, 4)
+		d.readColor(r, &s.BrushColor, present, 5)
+		var num int
+		if hasField(present, 6) {
+			num = int(r.u8())
+		} else {
+			num = len(s.Points)
+		}
+		if hasField(present, 7) {
+			r.u8() // cbData
+			s.Points = readDeltaPoints(r, num)
+		}
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_POLYGON_CB:
+		s := &d.polygonCB
+		d.readCoord(r, &s.XStart, present, 1, delta)
+		d.readCoord(r, &s.YStart, present, 2, delta)
+		d.readU8(r, &s.Rop2, present, 3)
+		d.readU8(r, &s.FillMode, present, 4)
+		d.readColor(r, &s.BackColor, present, 5)
+		d.readColor(r, &s.ForeColor, present, 6)
+		readBrush(r, &s.Brush, uint8((present>>6)&0x1F))
+		var num int
+		if hasField(present, 12) {
+			num = int(r.u8())
+		} else {
+			num = len(s.Points)
+		}
+		if hasField(present, 13) {
+			r.u8() // cbData
+			s.Points = readDeltaPoints(r, num)
+		}
+		s.Rop2 &= 0x1F
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_ELLIPSE_SC:
+		s := &d.ellipseSC
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Right, present, 3, delta)
+		d.readCoord(r, &s.Bottom, present, 4, delta)
+		d.readU8(r, &s.Rop2, present, 5)
+		d.readU8(r, &s.FillMode, present, 6)
+		d.readColor(r, &s.Color, present, 7)
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_ELLIPSE_CB:
+		s := &d.ellipseCB
+		d.readCoord(r, &s.Left, present, 1, delta)
+		d.readCoord(r, &s.Top, present, 2, delta)
+		d.readCoord(r, &s.Right, present, 3, delta)
+		d.readCoord(r, &s.Bottom, present, 4, delta)
+		d.readU8(r, &s.Rop2, present, 5)
+		d.readU8(r, &s.FillMode, present, 6)
+		d.readColor(r, &s.BackColor, present, 7)
+		d.readColor(r, &s.ForeColor, present, 8)
+		readBrush(r, &s.Brush, uint8((present>>8)&0x1F))
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_GLYPH_INDEX:
+		s := &d.glyphIndex
+		d.readU8(r, &s.CacheID, present, 1)
+		d.readU8(r, &s.FlAccel, present, 2)
+		d.readU8(r, &s.UlCharInc, present, 3)
+		d.readU8(r, &s.FOpRedundant, present, 4)
+		d.readColor(r, &s.BackColor, present, 5)
+		d.readColor(r, &s.ForeColor, present, 6)
+		var v int16
+		readI16 := func(dst *int16, n uint8) {
+			if hasField(present, n) {
+				v = r.i16()
+				*dst = v
+			}
+		}
+		readI16(&s.BkLeft, 7)
+		readI16(&s.BkTop, 8)
+		readI16(&s.BkRight, 9)
+		readI16(&s.BkBottom, 10)
+		readI16(&s.OpLeft, 11)
+		readI16(&s.OpTop, 12)
+		readI16(&s.OpRight, 13)
+		readI16(&s.OpBottom, 14)
+		readBrush(r, &s.Brush, uint8((present>>14)&0x1F))
+		readI16(&s.X, 20)
+		readI16(&s.Y, 21)
+		if hasField(present, 22) {
+			n := int(r.u8())
+			s.Data = append([]byte(nil), r.bytes(n)...)
+		}
+		cp := *s
+		o.Primary = &cp
+
+	case ORDER_TYPE_FAST_INDEX:
+		// Not negotiated (glyph support is NONE). Consume the fixed fields so
+		// the stream stays aligned.
+		r.skip(1) // cacheId
+		if hasField(present, 2) {
+			r.skip(2)
+		}
+		if hasField(present, 3) {
+			r.skip(3)
+		}
+		if hasField(present, 4) {
+			r.skip(3)
+		}
+		for n := uint8(5); n <= 14; n++ {
+			if hasField(present, n) {
+				r.skip(2)
+			}
+		}
+		if hasField(present, 15) {
+			n := int(r.u8())
+			r.skip(n)
+		}
+
+	default:
+		return fmt.Errorf("unsupported primary order type 0x%02x", o.Type)
+	}
+	return r.err
+}
+
+// readBounds decodes the TS_BOUNDS structure, keeping unspecified edges.
+// Per MS-RDPEGDI / FreeRDP update_read_bounds(), each edge is either present
+// with an absolute 16-bit coordinate (BOUND_LEFT/TOP/RIGHT/BOTTOM) or carries
+// a 1-byte delta (BOUND_DELTA_*) when the absolute bit is clear; an edge with
+// neither bit keeps its previous value.
+func (d *OrderDecoder) readBounds(r *orderReader) {
+	flags := r.u8()
+	if r.err != nil {
+		return
+	}
+	readEdge := func(dst *int32, absBit, deltaBit uint8) {
+		if flags&absBit != 0 {
+			*dst = int32(r.i16())
+		} else if flags&deltaBit != 0 {
+			*dst += int32(int8(r.u8()))
+		}
+	}
+	readEdge(&d.bounds.Left, 0x01, 0x10)
+	readEdge(&d.bounds.Top, 0x02, 0x20)
+	readEdge(&d.bounds.Right, 0x04, 0x40)
+	readEdge(&d.bounds.Bottom, 0x08, 0x80)
+}
+
+// --- secondary ---------------------------------------------------------------
+
+func (d *OrderDecoder) decodeSecondary(r *orderReader, o *OrderPdu) error {
+	// Secondary order header: orderLength (2), extraFlags (2), orderType (1).
+	// The payload length (excluding the 7-byte header) is orderLength+7 bytes
+	// counted from right after the orderType byte.
+	orderLength := int(int16(r.u16()))
+	extraFlags := r.u16()
+	orderType := r.u8()
+	if r.err != nil {
+		return r.err
+	}
+	o.Type = orderType
+	if orderLength < 0 {
+		return fmt.Errorf("secondary order 0x%02x: negative length %d", orderType, orderLength)
+	}
+	payloadLen := orderLength + 7
+	payload := r.bytes(payloadLen)
+	if r.err != nil {
+		return fmt.Errorf("secondary order 0x%02x: %w", orderType, r.err)
+	}
+	sr := &orderReader{b: payload}
+
+	switch orderType {
+	case ORDER_TYPE_BITMAP_UNCOMPRESSED, ORDER_TYPE_CACHE_BITMAP_COMPRESSED:
+		o.Secondary = decodeCacheBitmapV1(sr, extraFlags, orderType == ORDER_TYPE_CACHE_BITMAP_COMPRESSED)
+
+	case ORDER_TYPE_BITMAP_UNCOMPRESSED_V2, ORDER_TYPE_BITMAP_COMPRESSED_V2:
+		o.Secondary = decodeCacheBitmapV2(sr, extraFlags, orderType == ORDER_TYPE_BITMAP_COMPRESSED_V2)
+
+	case ORDER_TYPE_BITMAP_COMPRESSED_V3:
+		o.Secondary = decodeCacheBitmapV3(sr, extraFlags)
+
+	case ORDER_TYPE_CACHE_COLOR_TABLE:
+		o.Secondary = decodeCacheColorTable(sr)
+
+	case ORDER_TYPE_CACHE_BRUSH:
+		o.Secondary = decodeCacheBrush(sr)
+
+	case ORDER_TYPE_CACHE_GLYPH:
+		// Glyph cache is not negotiated (GLYPH_SUPPORT_NONE); ignore payload.
+
+	default:
+		slog.Debug("orders: ignoring unsupported secondary order", "type", orderType)
+	}
+	if sr.err != nil {
+		return fmt.Errorf("secondary order 0x%02x: %w", orderType, sr.err)
+	}
+	return nil
+}
+
+func decodeCacheBitmapV1(r *orderReader, extraFlags uint16, compressed bool) *CacheBitmapOrder {
+	cb := &CacheBitmapOrder{Version: 1, Compressed: compressed}
+	cb.CacheID = r.u8()
+	r.u8() // pad1Octet
+	w := int(r.u8())
+	h := int(r.u8())
+	cb.Bpp = r.u8()
+	length := int(r.u16())
+	cb.CacheIndex = r.u16()
+	cb.Width, cb.Height = w, h
+	if r.err != nil {
+		return cb
+	}
+	if compressed && extraFlags&noBitmapCompressionHdr == 0 {
+		// 8-byte TS_CD_HEADER precedes the RLE stream.
+		hdr := r.bytes(8)
+		if r.err != nil {
+			return cb
+		}
+		if length >= 8 {
+			length -= 8
+		}
+		if len(hdr) == 8 {
+			cb.Key1 = uint32(hdr[2])<<16 | uint32(hdr[3]) // cbCompMainBodySize for debugging
+		}
+	}
+	body := r.bytes(length)
+	if r.err != nil {
+		return cb
+	}
+	cb.BGRA = decodeBitmapToBGRA(body, w, h, int(cb.Bpp), compressed)
+	return cb
+}
+
+func decodeCacheBitmapV2(r *orderReader, flags uint16, compressed bool) *CacheBitmapOrder {
+	cb := &CacheBitmapOrder{Version: 2, Compressed: compressed}
+	cb.CacheID = uint8(flags & 0x0007)
+	f := uint16(flags&0xFF80) >> 7
+	bppID := (flags & 0x0078) >> 3
+	cb.Bpp = cbr2Bpp(bppID)
+	if cb.Bpp == 0 {
+		r.fail(fmt.Errorf("cache bitmap v2: invalid bpp id %d", bppID))
+		return cb
+	}
+	if f&CBR2_PERSISTENT_KEY_PRESENT != 0 {
+		cb.Key1 = r.u32()
+		cb.Key2 = r.u32()
+	}
+	w := int(r.twoByteUnsigned())
+	h := w
+	if f&CBR2_HEIGHT_SAME_AS_WIDTH == 0 {
+		h = int(r.twoByteUnsigned())
+	}
+	length := int(r.fourByteUnsigned())
+	index := r.twoByteUnsigned()
+	cb.Width, cb.Height, cb.CacheIndex = w, h, index
+	if f&CBR2_DO_NOT_CACHE != 0 {
+		cb.DoNotCache = true
+		cb.CacheIndex = BitmapCacheWaitingListIndex
+	}
+	if r.err != nil {
+		return cb
+	}
+	if compressed && f&CBR2_NO_BITMAP_COMPRESSION_HDR == 0 {
+		// cbCompFirstRowSize, cbCompMainBodySize, cbScanWidth, cbUncompressedSize
+		_ = r.u16()
+		mainBody := int(r.u16())
+		_ = r.u16()
+		_ = r.u16()
+		length = mainBody
+	}
+	if length <= 0 {
+		r.fail(fmt.Errorf("cache bitmap v2: zero length"))
+		return cb
+	}
+	data := r.bytes(length)
+	if r.err != nil {
+		return cb
+	}
+	cb.BGRA = decodeBitmapToBGRA(data, w, h, int(cb.Bpp), compressed)
+	return cb
+}
+
+func decodeCacheBitmapV3(r *orderReader, flags uint16) *CacheBitmapOrder {
+	cb := &CacheBitmapOrder{Version: 3, Compressed: true}
+	cb.CacheID = uint8(flags & 0x0007)
+	f := uint16(flags&0xFF80) >> 7
+	bppID := (flags & 0x0078) >> 3
+	cb.Bpp = cbr2Bpp(bppID)
+	cb.CacheIndex = r.u16()
+	cb.Key1 = r.u32()
+	cb.Key2 = r.u32()
+	dataBpp := r.u8()
+	r.u8() // reserved1
+	r.u8() // reserved2
+	codecID := r.u8()
+	w := int(r.u16())
+	h := int(r.u16())
+	length := int(r.u32())
+	if r.err != nil {
+		return cb
+	}
+	if cb.Bpp == 0 {
+		cb.Bpp = dataBpp
+	}
+	if cb.Bpp < 1 || cb.Bpp > 32 {
+		cb.Bpp = dataBpp
+	}
+	cb.Width, cb.Height = w, h
+	if f&CBR3_DO_NOT_CACHE != 0 {
+		cb.DoNotCache = true
+		cb.CacheIndex = BitmapCacheWaitingListIndex
+	}
+	if length <= 0 {
+		r.fail(fmt.Errorf("cache bitmap v3: zero length"))
+		return cb
+	}
+	data := r.bytes(length)
+	if r.err != nil {
+		return cb
+	}
+	if codecID != 0 {
+		slog.Warn("orders: cache bitmap v3 uses non-raw codec, cannot decode", "codecID", codecID, "w", w, "h", h)
+		return cb
+	}
+	cb.BGRA = decodeBitmapToBGRA(data, w, h, int(dataBpp), true)
+	return cb
+}
+
+// cbr2Bpp maps the 4-bit bitsPerPixelId of cache bitmap v2/v3 to bits per pixel.
+func cbr2Bpp(id uint16) uint8 {
+	switch id {
+	case 0x3:
+		return 8
+	case 0x4:
+		return 16
+	case 0x5:
+		return 24
+	case 0x6:
+		return 32
+	}
+	return 0
+}
+
+func decodeCacheColorTable(r *orderReader) *CacheColorTableOrder {
+	ct := &CacheColorTableOrder{}
+	ct.CacheIndex = r.u8()
+	n := int(r.u16())
+	if n != 256 {
+		r.fail(fmt.Errorf("cache color table: numberColors=%d", n))
+		return ct
+	}
+	for i := 0; i < 256; i++ {
+		// colorTable entries are 4-byte COLORREF values (B,G,R,pad)
+		ct.Colors[i] = r.u32() & 0x00FFFFFF
+	}
+	return ct
+}
+
+func decodeCacheBrush(r *orderReader) *CacheBrushOrder {
+	cb := &CacheBrushOrder{}
+	cb.Index = r.u8()
+	format := r.u8()
+	cb.Bpp = bmfBpp(format)
+	if cb.Bpp == 0 {
+		r.fail(fmt.Errorf("cache brush: invalid format 0x%02x", format))
+		return cb
+	}
+	cb.CX = r.u8()
+	cb.CY = r.u8()
+	cb.Style = r.u8()
+	length := int(r.u8())
+	if r.err != nil {
+		return cb
+	}
+	if cb.CX != 8 || cb.CY != 8 {
+		// Non 8x8 cached brushes do not carry data in the order.
+		return cb
+	}
+	if cb.Bpp == 1 {
+		if length != 8 {
+			r.fail(fmt.Errorf("cache brush: 1bpp length %d", length))
+			return cb
+		}
+		// Rows are encoded bottom-up: the first byte is row 7.
+		raw := r.bytes(8)
+		if r.err != nil {
+			return cb
+		}
+		cb.Data = make([]byte, 8)
+		for i := 0; i < 8; i++ {
+			cb.Data[i] = raw[7-i]
+		}
+		return cb
+	}
+	// Multi-bpp brush: either RLE-compressed (length 20/24/28/32) or raw
+	// (8 rows * (bpp/8) bytes, rows reversed).
+	rowBytes := int(cb.Bpp / 8)
+	compressedLen := 16 + 4*rowBytes
+	if length == compressedLen {
+		raw := r.bytes(compressedLen)
+		if r.err != nil {
+			return cb
+		}
+		cb.Data = decompressBrush(raw, rowBytes)
+		return cb
+	}
+	if length < rowBytes*8 {
+		r.fail(fmt.Errorf("cache brush: short data %d", length))
+		return cb
+	}
+	raw := r.bytes(rowBytes * 8)
+	if r.err != nil {
+		return cb
+	}
+	cb.Data = make([]byte, rowBytes*8)
+	for y := 0; y < 8; y++ {
+		copy(cb.Data[y*rowBytes:(y+1)*rowBytes], raw[(7-y)*rowBytes:(8-y)*rowBytes])
+	}
+	return cb
+}
+
+// decompressBrush decodes the compressed 8x8 colour brush: 16 bytes of
+// 2-bit pixel indices (4 pixels per byte, MSB first) followed by a 4-colour
+// palette of bytesPerPixel bytes per entry. Decoded rows are stored
+// bottom-up in the wire data, so row 7-y is written for decoded row y (same
+// layout as the uncompressed variant, rows top-down in cb.Data).
+func decompressBrush(raw []byte, bytesPerPixel int) []byte {
+	if len(raw) < 16+4*bytesPerPixel {
+		return nil
+	}
+	indices := raw[:16]
+	palette := raw[16:]
+	out := make([]byte, 8*8*bytesPerPixel)
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			b := indices[y*4+x/4]
+			idx := int((b >> uint((3-(x%4))*2)) & 0x03)
+			dstRow := 7 - y
+			src := palette[idx*bytesPerPixel : idx*bytesPerPixel+bytesPerPixel]
+			d := (dstRow*8 + x) * bytesPerPixel
+			copy(out[d:d+bytesPerPixel], src)
+		}
+	}
+	return out
+}
+
+// decodeBitmapToBGRA converts wire bitmap bytes into top-down BGRA32 (4 bytes
+// per pixel, A forced to 0xFF). Uncompressed wire data is bottom-up; compressed
+// (RLE) streams are bottom-up on the wire too but core.DecompressInto already
+// returns them top-down, so only the raw path is reversed here.
+func decodeBitmapToBGRA(raw []byte, w, h, bpp int, compressed bool) []byte {
+	if w <= 0 || h <= 0 || bpp <= 0 {
+		return nil
+	}
+	bytesPerPixel := bpp / 8
+	if bpp == 15 {
+		bytesPerPixel = 2
+	}
+	if bytesPerPixel < 2 || bytesPerPixel > 4 {
+		slog.Warn("orders: unsupported cached bitmap bpp", "bpp", bpp, "w", w, "h", h)
+		return nil
+	}
+	var pixels []byte
+	if compressed {
+		pixels = core.DecompressInto(raw, nil, w, h, bytesPerPixel)
+	} else {
+		need := w * h * bytesPerPixel
+		if len(raw) < need {
+			slog.Warn("orders: truncated cached bitmap", "len", len(raw), "need", need, "w", w, "h", h)
+			return nil
+		}
+		pixels = raw[:need]
+	}
+	if len(pixels) < w*h*bytesPerPixel {
+		slog.Warn("orders: cached bitmap decompression produced short data", "len", len(pixels), "want", w*h*bytesPerPixel)
+		return nil
+	}
+	out := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		// Orientation: core.DecompressInto already emits top-down rows for
+		// compressed (RLE) streams (the wire stream is bottom-up, the
+		// decompressor reverses it), whereas raw uncompressed wire data is
+		// bottom-up and still needs reversing here.
+		srcRow := y * w * bytesPerPixel
+		if !compressed {
+			srcRow = (h - 1 - y) * w * bytesPerPixel
+		}
+		dstRow := y * w * 4
+		switch bytesPerPixel {
+		case 4:
+			for x := 0; x < w; x++ {
+				s := srcRow + x*4
+				d := dstRow + x*4
+				out[d] = pixels[s]
+				out[d+1] = pixels[s+1]
+				out[d+2] = pixels[s+2]
+				out[d+3] = 0xFF
+			}
+		case 3:
+			for x := 0; x < w; x++ {
+				s := srcRow + x*3
+				d := dstRow + x*4
+				out[d] = pixels[s]
+				out[d+1] = pixels[s+1]
+				out[d+2] = pixels[s+2]
+				out[d+3] = 0xFF
+			}
+		case 2:
+			is555 := bpp == 15
+			for x := 0; x < w; x++ {
+				s := srcRow + x*2
+				// 16bpp wire pixels are big-endian.
+				v := uint16(pixels[s])<<8 | uint16(pixels[s+1])
+				var r8, g8, b8 uint8
+				if is555 {
+					r8 = uint8((v >> 7) & 0xF8)
+					g8 = uint8((v >> 2) & 0xF8)
+					b8 = uint8((v << 3) & 0xF8)
+				} else {
+					r8 = uint8((v >> 8) & 0xF8)
+					g8 = uint8((v >> 3) & 0xFC)
+					b8 = uint8((v << 3) & 0xF8)
+				}
+				d := dstRow + x*4
+				out[d] = b8
+				out[d+1] = g8
+				out[d+2] = r8
+				out[d+3] = 0xFF
+			}
+		}
+	}
+	return out
+}
+
+// --- altsec ------------------------------------------------------------------
+
+func (d *OrderDecoder) decodeAltSec(r *orderReader, o *OrderPdu) error {
+	switch o.Type {
+	case ORDER_TYPE_SWITCH_SURFACE:
+		o.SwitchSurface = &SwitchSurfaceOrder{BitmapID: r.u16()}
+
+	case ORDER_TYPE_FRAME_MARKER:
+		o.FrameMarker = &FrameMarkerOrder{Action: r.u32()}
+
+	case ORDER_TYPE_CREATE_OFFSCREEN_BITMAP:
+		flags := r.u16()
+		cx := r.u16()
+		cy := r.u16()
+		id := flags & 0x7FFF
+		if flags&0x8000 != 0 {
+			n := int(r.u16())
+			r.skip(n * 2)
+		}
+		o.Offscreen = &OffscreenBitmapOrder{ID: id, CX: cx, CY: cy}
+
+	case ORDER_TYPE_CREATE_NINE_GRID_BITMAP:
+		// bitmapBpp(1) bitmapId(2) flFlags(4) left(4) right(4) top(4) bottom(4) transparent(4)
+		r.skip(1 + 2 + 4 + 4 + 4 + 4 + 4 + 4)
+
+	case ORDER_TYPE_STREAM_BITMAP_FIRST:
+		bitmapFlags := r.u8()
+		r.skip(1 + 2 + 2 + 2)      // bitmapBpp, bitmapType, bitmapWidth, bitmapHeight
+		if bitmapFlags&0x04 != 0 { // STREAM_BITMAP_V2
+			r.skip(4)
+		} else {
+			r.skip(2)
+		}
+		n := int(r.u16())
+		r.skip(n)
+
+	case ORDER_TYPE_STREAM_BITMAP_NEXT:
+		r.skip(1 + 2)
+		n := int(r.u16())
+		r.skip(n)
+
+	case ORDER_TYPE_GDIPLUS_FIRST, ORDER_TYPE_GDIPLUS_END:
+		r.skip(1) // pad1Octet
+		cbSize := int(r.u16())
+		r.skip(8) // cbTotalSize, cbTotalEmfSize
+		r.skip(cbSize)
+
+	case ORDER_TYPE_GDIPLUS_NEXT:
+		r.skip(1) // pad1Octet
+		cbSize := int(r.u16())
+		r.skip(cbSize)
+
+	case ORDER_TYPE_GDIPLUS_CACHE_FIRST:
+		r.skip(1 + 2 + 2) // flags, cacheType, cacheIndex
+		cbSize := int(r.u16())
+		r.skip(4) // cbTotalSize
+		r.skip(cbSize)
+
+	case ORDER_TYPE_GDIPLUS_CACHE_NEXT:
+		r.skip(1 + 2 + 2) // flags, cacheType, cacheIndex
+		cbSize := int(r.u16())
+		r.skip(cbSize)
+
+	case ORDER_TYPE_GDIPLUS_CACHE_END:
+		r.skip(1 + 2 + 2) // flags, cacheType, cacheIndex
+		cbSize := int(r.u16())
+		r.skip(4) // cbTotalSize
+		r.skip(cbSize)
+
+	case ORDER_TYPE_WINDOW:
+		// Not negotiated (no RAIL window orders here). Consume nothing.
+	case ORDER_TYPE_COMPDESK_FIRST:
+		// no payload
+
+	default:
+		slog.Debug("orders: ignoring unsupported altsec order", "type", o.Type)
+	}
+	return r.err
 }

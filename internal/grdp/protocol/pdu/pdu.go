@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 
 	"github.com/stubbedev/win-rdp-mcp/internal/grdp/core"
@@ -92,7 +93,13 @@ func NewPDULayer(t core.Transport) *PDULayer {
 			CAPSTYPE_SHARE:           &ShareCapability{},
 			CAPSTYPE_COLORCACHE:      &ColorCacheCapability{6, 0},
 			CAPSTYPE_SOUND:           &SoundCapability{0x0001, 0},
-			CAPSTYPE_INPUT:           &InputCapability{},
+			CAPSTYPE_INPUT: &InputCapability{
+				Flags:               INPUT_FLAG_SCANCODES | INPUT_FLAG_MOUSEX | INPUT_FLAG_UNICODE,
+				KeyboardLayout:      0x0409,
+				KeyboardType:        4,
+				KeyboardSubType:     0,
+				KeyboardFunctionKey: 12,
+			},
 			CAPSTYPE_FONT:            &FontCapability{0x0001, 0},
 			CAPSTYPE_BRUSH:           &BrushCapability{BRUSH_COLOR_8x8},
 			CAPSTYPE_GLYPHCACHE:      &GlyphCapability{},
@@ -155,6 +162,14 @@ type Client struct {
 	*PDULayer
 	clientCoreData *gcc.ClientCoreData
 	buff           *bytes.Buffer
+	// ordersDec carries the cross-order state (previous field values for
+	// delta coordinates, current clip bounds, current order type).
+	ordersDec OrderDecoder
+
+	// diagDumpSeq numbers failed-update payload dumps (WIN_RDP_DIAG_DUMP).
+	diagDumpSeq int
+	// ordersDumpSeq numbers raw ORDERS payload dumps (WIN_RDP_DIAG_ORDERS_DUMP).
+	ordersDumpSeq int
 }
 
 func NewClient(t core.Transport) *Client {
@@ -210,7 +225,15 @@ func (c *Client) recvDemandActivePDU(s []byte) {
 		c.serverCapabilities[caps.Type()] = caps
 	}
 	if ic, ok := c.serverCapabilities[CAPSTYPE_INPUT].(*InputCapability); ok {
-		c.serverFastPathInput = ic.Flags&INPUT_FLAG_FASTPATH_INPUT != 0
+		// INPUT_FLAG_FASTPATH_INPUT (0x0008) is only advertised by RDP 5.0/5.1
+		// servers; all newer servers (Win7/2008R2+, Win10, xrdp...) advertise
+		// fast-path input via INPUT_FLAG_FASTPATH_INPUT2 (0x0020).  Checking
+		// only the legacy bit made every input go slow-path, which Win7 kills
+		// with SetErrorInfo + disconnect.
+		c.serverFastPathInput = ic.Flags&(INPUT_FLAG_FASTPATH_INPUT|INPUT_FLAG_FASTPATH_INPUT2) != 0
+		if os.Getenv("WIN_RDP_INPUT_TRACE") != "" {
+			slog.Info("INPUTCAP", "flags", fmt.Sprintf("0x%04x", ic.Flags), "serverFastPathInput", c.serverFastPathInput, "fastPathSenderNil", c.fastPathSender == nil)
+		}
 	}
 
 	c.sendConfirmActivePDU()
@@ -238,12 +261,19 @@ func (c *Client) sendConfirmActivePDU() {
 	orderCapa := c.clientCapabilities[CAPSTYPE_ORDER].(*OrderCapability)
 	orderCapa.OrderFlags = NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT | COLORINDEXSUPPORT | ORDERFLAGS_EXTRA_FLAGS
 	orderCapa.OrderSupportExFlags |= ORDERFLAGS_EX_ALTSEC_FRAME_MARKER_SUPPORT
+	// Legacy GDI drawing orders are decoded and rendered by
+	// internal/grdp/order_renderer.go. Advertise the subset that is fully
+	// implemented; the server falls back to bitmap updates for anything
+	// that is not listed here.
 	orderCapa.OrderSupport[TS_NEG_DSTBLT_INDEX] = 1
 	orderCapa.OrderSupport[TS_NEG_PATBLT_INDEX] = 1
 	orderCapa.OrderSupport[TS_NEG_SCRBLT_INDEX] = 1
-	//orderCapa.OrderSupport[TS_NEG_LINETO_INDEX] = 1
-	//orderCapa.OrderSupport[TS_NEG_MEMBLT_INDEX] = 1
-	//orderCapa.OrderSupport[TS_NEG_MEM3BLT_INDEX] = 1
+	orderCapa.OrderSupport[TS_NEG_OPAQUE_RECT_INDEX] = 1
+	orderCapa.OrderSupport[TS_NEG_LINETO_INDEX] = 1
+	orderCapa.OrderSupport[TS_NEG_MEMBLT_INDEX] = 1
+	orderCapa.OrderSupport[TS_NEG_MEM3BLT_INDEX] = 1
+	// Glyph cache orders are not negotiated (GLYPH_SUPPORT_NONE below), so
+	// text is sent as cached bitmaps drawn with MemBlt/Mem3Blt instead.
 	//orderCapa.OrderSupport[TS_NEG_POLYLINE_INDEX] = 1
 	/*orderCapa.OrderSupport[TS_NEG_MULTIOPAQUERECT_INDEX] = 1
 	orderCapa.OrderSupport[TS_NEG_GLYPH_INDEX_INDEX] = 1
@@ -502,6 +532,12 @@ func (c *Client) RecvFastPath(secFlag byte, s []byte) {
 			payload = c.buff.Bytes()
 		}
 
+		// Optional raw dump of every ORDERS update for offline replay
+		// (WIN_RDP_DIAG_ORDERS_DUMP=<dir>, first 64 batches).
+		if updateCode == FASTPATH_UPDATETYPE_ORDERS && diagOn {
+			c.dumpOrdersPayload(payload)
+		}
+
 		// Surface Commands: parse directly (needs to know data size)
 		if updateCode == FASTPATH_UPDATETYPE_SURFCMDS {
 			result := ParseSurfaceCommands(payload)
@@ -515,10 +551,62 @@ func (c *Client) RecvFastPath(secFlag byte, s []byte) {
 		}
 
 		pr := bytes.NewReader(payload)
-		p, err := readFastPathUpdatePDU(pr, updateCode)
+		p, err := readFastPathUpdatePDU(pr, updateCode, &c.ordersDec)
 		if err != nil {
 			slog.Warn("readFastPathUpdatePDU:", "Code", FastPathUpdateType(updateCode), "err", err)
+			if diagOn {
+				hx := payload
+				if len(hx) > 48 {
+					hx = hx[:48]
+				}
+				Diagf("fp ERR code=%d(%s) size=%d frag=%d err=%v head=% x", updateCode, FastPathUpdateType(updateCode), len(payload), fragmentation, err, hx)
+				c.dumpFailedPayload(updateCode, payload)
+			}
 			continue
+		}
+		if diagOn {
+			switch updateCode {
+			case FASTPATH_UPDATETYPE_BITMAP:
+				rects := p.Data.(*FastPathBitmapUpdateDataPDU).Rectangles
+				if len(rects) > 0 {
+					l, t, r, b := int(rects[0].DestLeft), int(rects[0].DestTop), int(rects[0].DestRight), int(rects[0].DestBottom)
+					var pixels int
+					compFlag := false
+					bpps := map[uint16]int{}
+					mixed := true
+					for i := range rects {
+						rc := &rects[i]
+						if int(rc.DestLeft) < l {
+							l = int(rc.DestLeft)
+						}
+						if int(rc.DestTop) < t {
+							t = int(rc.DestTop)
+						}
+						if int(rc.DestRight) > r {
+							r = int(rc.DestRight)
+						}
+						if int(rc.DestBottom) > b {
+							b = int(rc.DestBottom)
+						}
+						pixels += int(rc.Width) * int(rc.Height)
+						if rc.Flags&BITMAP_COMPRESSION != 0 {
+							compFlag = true
+						}
+						bpps[rc.BitsPerPixel]++
+						if rc.Width != rc.DestRight-rc.DestLeft+1 || rc.Height != rc.DestBottom-rc.DestTop+1 {
+							mixed = false
+						}
+					}
+					Diagf("fp BITMAP size=%d n=%d bbox=(%d,%d)-(%d,%d) px=%d bpp=%v comp=%v tight=%v", len(payload), len(rects), l, t, r, b, pixels, bpps, compFlag, mixed)
+				}
+			case FASTPATH_UPDATETYPE_ORDERS:
+				orders := p.Data.(*FastPathOrdersPDU)
+				Diagf("fp ORDERS size=%d n=%d hist=%s", len(payload), len(orders.OrderPdus), DiagOrderHist(orders.OrderPdus))
+			default:
+				if fpOtherLog.allow(60) {
+					Diagf("fp code=%d(%s) size=%d frag=%d", updateCode, FastPathUpdateType(updateCode), len(payload), fragmentation)
+				}
+			}
 		}
 
 		if updateCode == FASTPATH_UPDATETYPE_BITMAP {
@@ -540,6 +628,45 @@ func (c *Client) RecvFastPath(secFlag byte, s []byte) {
 	}
 }
 
+// dumpFailedPayload writes the raw payload of an update that failed to decode
+// to WIN_RDP_DIAG_DUMP (a directory) as fail-<seq>-code<code>.bin so the exact
+// bytes can be replayed offline in a unit test.  No-op unless WIN_RDP_DIAG is
+// on and WIN_RDP_DIAG_DUMP points to an existing directory.  At most 64 dumps
+// per session are kept.
+func (c *Client) dumpFailedPayload(updateCode byte, payload []byte) {
+	dir := os.Getenv("WIN_RDP_DIAG_DUMP")
+	if dir == "" || c.diagDumpSeq >= 64 {
+		return
+	}
+	c.diagDumpSeq++
+	name := fmt.Sprintf("fail-%02d-code%d.bin", c.diagDumpSeq, updateCode)
+	path := dir + string(os.PathSeparator) + name
+	if err := os.WriteFile(path, payload, 0o644); err != nil {
+		Diagf("fp dump failed path=%s err=%v", path, err)
+		return
+	}
+	Diagf("fp dump %s size=%d path=%s", name, len(payload), path)
+}
+
+// dumpOrdersPayload writes the raw ORDERS update payload (numberOrders + order
+// stream) to WIN_RDP_DIAG_ORDERS_DUMP/orders-NNN.bin (first 64 batches per
+// session), regardless of whether decoding succeeds, so the exact wire bytes
+// can be replayed offline against OrderDecoder.
+func (c *Client) dumpOrdersPayload(payload []byte) {
+	dir := os.Getenv("WIN_RDP_DIAG_ORDERS_DUMP")
+	if dir == "" || c.ordersDumpSeq >= 64 {
+		return
+	}
+	c.ordersDumpSeq++
+	name := fmt.Sprintf("orders-%03d.bin", c.ordersDumpSeq)
+	path := dir + string(os.PathSeparator) + name
+	if err := os.WriteFile(path, payload, 0o644); err != nil {
+		Diagf("fp orders dump failed path=%s err=%v", path, err)
+		return
+	}
+	Diagf("fp orders dump %s size=%d", name, len(payload))
+}
+
 type InputEventsInterface interface {
 	Serialize() []byte
 }
@@ -551,11 +678,27 @@ type fastPathEncoder interface {
 }
 
 func (c *Client) SendInputEvents(msgType uint16, events []InputEventsInterface) {
+	traceInput := os.Getenv("WIN_RDP_INPUT_TRACE") != ""
+	if diagOn {
+		var parts []string
+		for _, e := range events {
+			parts = append(parts, fmt.Sprintf("%+v", e))
+		}
+		Diagf("input send msgType=%d events=%v fastpathOK=%v serverFastPathInput=%v", msgType, parts, c.serverFastPathInput, c.serverFastPathInput && c.fastPathSender != nil)
+	}
 	if c.serverFastPathInput && c.fastPathSender != nil && c.canSendFastPathInput(events) {
+		if traceInput {
+			ev := events[0]
+			slog.Info("INPUTTRACE", "route", "fastpath", "msgType", msgType, "event", fmt.Sprintf("%+v", ev))
+		}
 		if c.sendFastPathInputEvents(events) {
 			return
 		}
 		// Fall back to slow-path on send failure (e.g. legacy encryption).
+	}
+	if traceInput {
+		ev := events[0]
+		slog.Info("INPUTTRACE", "route", "slowpath", "msgType", msgType, "event", fmt.Sprintf("%+v", ev))
 	}
 
 	p := &ClientInputEventPDU{}
@@ -563,6 +706,9 @@ func (c *Client) SendInputEvents(msgType uint16, events []InputEventsInterface) 
 	p.SlowPathInputEvents = make([]SlowPathInputEvent, 0, p.NumEvents)
 	for _, in := range events {
 		seria := in.Serialize()
+		if diagOn {
+			Diagf("input slowpath msgType=%d len=%d bytes=% x", msgType, len(seria), seria)
+		}
 		s := SlowPathInputEvent{0, msgType, len(seria), seria}
 		p.SlowPathInputEvents = append(p.SlowPathInputEvents, s)
 	}
@@ -588,11 +734,20 @@ func (c *Client) canSendFastPathInput(events []InputEventsInterface) bool {
 func (c *Client) sendFastPathInputEvents(events []InputEventsInterface) bool {
 	buf := fastPathBufPool.Get().([]byte)
 	buf = buf[:0]
-	buf = append(buf, byte(len(events)))
+	// TS_FP_INPUT_PDU fpInputHeader (MS-RDPBCGR 2.2.8.1.2):
+	//   bits 7-6 action (0 = fastpath), bits 5-2 numEvents, bits 1-0 flags.
+	// len(events) <= 15 is guaranteed by canSendFastPathInput.
+	buf = append(buf, byte(len(events)<<2))
 	for _, e := range events {
 		buf = e.(fastPathEncoder).FastPathEncode(buf)
 	}
+	if os.Getenv("WIN_RDP_INPUT_TRACE") != "" {
+		slog.Info("INPUTTRACE", "fastpathPayload", fmt.Sprintf("% x", buf))
+	}
 	_, err := c.fastPathSender.SendFastPath(0, buf)
+	if diagOn {
+		Diagf("input fastpath bytes=% x", buf)
+	}
 	fastPathBufPool.Put(buf[:cap(buf)])
 	if err != nil {
 		// Disable for the rest of the session so we don't keep paying the

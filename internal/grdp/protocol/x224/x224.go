@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 
 	"github.com/lunixbochs/struc"
@@ -196,6 +197,13 @@ func New(t core.Transport) *X224 {
 		requestedProtocol: PROTOCOL_SSL | PROTOCOL_HYBRID,
 		selectedProtocol:  PROTOCOL_SSL,
 		dataHeader:        NewDataHeader(),
+	}
+	// Legacy compatibility: some old RDP servers (Windows 7 / Server 2008 R2
+	// era) accept PROTOCOL_SSL during X.224 negotiation but abort the
+	// CredSSP/NLA exchange with a TLS internal_error alert. Requesting
+	// TLS-only security (standard RDP login inside the TLS channel) works.
+	if v := os.Getenv("WIN_RDP_FORCE_TLS_ONLY"); v == "1" || v == "true" {
+		x.requestedProtocol = PROTOCOL_SSL
 	}
 
 	t.On("close", func() {
